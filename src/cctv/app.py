@@ -18,7 +18,8 @@ from fastapi.staticfiles import StaticFiles
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
-from cctv import db, guard
+from cctv import db, guard, recording
+from cctv.recording import RECORDER
 from cctv.auth import (
     SESSION_COOKIE, SESSION_TTL_SECONDS, LoginGuard, hash_password, new_session_token, verify_password
 )
@@ -85,8 +86,10 @@ def _start_runtime() -> None:
                             db.list_cameras(), port=int(db.get_meta("dvr_rtsp_port", "554")))
         GO2RTC.start()
         ENGINE.reload()
+        RECORDER.start(GO2RTC)
     except Exception:
         ENGINE.stop()
+        RECORDER.stop()
         GO2RTC.stop()
         _stream_error = "Could not start video. Check setup and rescan in Settings."
         log.error("Camera runtime could not start")
@@ -100,9 +103,11 @@ def _monitor(stop: threading.Event) -> None:
             if _blocked():
                 if ENGINE.running or GO2RTC.proc:
                     ENGINE.stop()
+                    RECORDER.stop()
                     GO2RTC.stop()
             elif GO2RTC.proc and GO2RTC.proc.poll() is not None:
                 ENGINE.stop()
+                RECORDER.stop()
                 GO2RTC.stop()
                 _start_runtime()
 
@@ -116,6 +121,7 @@ async def lifespan(app):
             raise RuntimeError("Another dashboard is using this data directory") from None
         db.init_db()
         _migrate()
+        recording.init_db()
         stop = threading.Event()
         cleanup = start_retention_loop(stop)
         _start_runtime()
@@ -128,6 +134,7 @@ async def lifespan(app):
             monitor.join()
             cleanup.join()
             ENGINE.stop()
+            RECORDER.stop()
             GO2RTC.stop()
 
 
@@ -177,6 +184,7 @@ def public_settings() -> dict:
         setup_complete=db.is_setup_complete(),
     )
     settings.setdefault("retention_gb", 10)
+    settings.setdefault("recording", recording.RecordingSettings().model_dump())
     return settings
 
 
@@ -208,6 +216,7 @@ def _configure(body: DVRBody) -> dict:
         raise HTTPException(400, "Enter the DVR device password.")
     # Drain prior readers before discovery. Never race a scan against automatic reconnect.
     ENGINE.stop()
+    RECORDER.stop()
     GO2RTC.stop()
     _stream_error = "Video paused. Rescan in Settings to resume."
     # A pending rejection may have arrived while the previous relay was draining.
@@ -301,7 +310,7 @@ def logout(request: Request) -> JSONResponse:
 @app.get("/api/status")
 def status(request: Request) -> dict:
     user = require_auth(request)
-    return {**user, **ENGINE.status(), "auth_failed": _blocked(), "stream_error": _stream_error}
+    return {**user, **ENGINE.status(), "recording": RECORDER.status(), "auth_failed": _blocked(), "stream_error": _stream_error}
 
 
 @app.get("/api/settings")
@@ -314,6 +323,12 @@ def _save(body: ArmBody) -> None:
     changes = body.model_dump(exclude_unset=True)
     secrets = {k: changes.pop(k) for k in _SECRET_FIELDS if k in changes}
     current = db.get_json("settings", {})
+    if "recording" in changes:
+        updated = {**current.get("recording", {}), **changes["recording"]}
+        valid_ids = {str(c["id"]) for c in db.list_cameras()}
+        if set(updated.get("modes", {})) - valid_ids:
+            raise HTTPException(400, "Unknown recording camera.")
+        changes["recording"] = recording.RecordingSettings.model_validate(updated).model_dump()
     current.update(changes)
     if current.get("arm_mode") == "schedule" and not current.get("arm_schedule"):
         raise HTTPException(400, "Add an active time window first.")
@@ -325,6 +340,8 @@ def _save(body: ArmBody) -> None:
     if secrets:
         save_notification_secrets(secrets)
     db.set_json("settings", current)
+    if "recording" in changes:
+        RECORDER.configure()
     if ENGINE.running and changes.get("performance", ENGINE.profile) != ENGINE.profile:
         ENGINE.reload()
 

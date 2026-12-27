@@ -7,6 +7,8 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from cctv.recording import RecordingSettings
+
 Clock = Annotated[str, Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")]
 Unit = Annotated[float, Field(ge=0, le=1)]
 Seconds = Annotated[float, Field(ge=0, le=86400)]
@@ -100,6 +102,7 @@ ObjectType = Literal["person", "car", "motorcycle", "bus", "truck", "bicycle",
 
 
 class SettingsBody(ArmBody):
+    recording: RecordingSettings = Field(default_factory=RecordingSettings)
     excluded_types: dict[CameraKey, Annotated[list[ObjectType], Field(max_length=12)]] = Field(
         default_factory=dict, max_length=64
     )

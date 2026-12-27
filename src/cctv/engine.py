@@ -14,6 +14,7 @@ from cctv.capture import FrameGrabber
 from cctv.clips import ClipWriter, RingBuffer, save_snapshot
 from cctv.detector import BATCH_SIZE, PROFILES, ProcessDetector
 from cctv.notify import Notifier
+from cctv.recording import RECORDER
 from cctv.resources import RateMeter, process_stats
 from cctv.rules import RuleEngine, TrackView, is_armed
 from cctv.tamper import TamperDetector
@@ -318,6 +319,7 @@ class Engine:
             kind, title, detail, camera_id=camera_id, object_type=object_type,
             track_id=track_id, snapshot_path=snapshot,
         )
+        RECORDER.trigger(camera_id, timestamp or time.time())
         if self._clips and frame is not None:
             self._clips.schedule(alert_id, self.buffers[camera_id], timestamp or time.time())
         self._broadcast({
