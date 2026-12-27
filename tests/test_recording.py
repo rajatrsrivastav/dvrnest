@@ -82,7 +82,7 @@ def test_storage_limits_and_crash_recovery(root, tmp_path):
     rec.cleanup(rec.RecordingSettings(continuous_days=1, continuous_gb=0.1, event_gb=0.1))
     assert not a.exists() and not old.exists()
     assert b.exists() and e.exists()
-    orphan = root / f"rec_{uuid4().hex}_000001.mp4.part"
+    orphan = root / ".incoming" / f"rec_{uuid4().hex}_000001.mp4.part"
     orphan.write_bytes(b"truncated")
     with pytest.raises(ValueError):
         rec._publish(1, "continuous", orphan, now, now + 1)
@@ -118,7 +118,8 @@ def test_low_disk_stops_and_resumes_only_enabled_cameras(root, monkeypatch):
 
 
 @VIDEO
-def test_real_segment_mux_and_playback(root, monkeypatch, tmp_path):
+@pytest.mark.parametrize("mode", ["continuous", "event"])
+def test_real_segment_mux_and_playback(root, monkeypatch, tmp_path, mode):
     movie = tmp_path / "test.mp4"
     subprocess.run([
         "ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
@@ -129,8 +130,11 @@ def test_real_segment_mux_and_playback(root, monkeypatch, tmp_path):
     # Only the local test file protocol replaces the relay socket.
     monkeypatch.setattr(rec, "INPUT_ARGS", [arg.replace("pipe,rtsp,rtp,tcp", "pipe,file")
                                            for arg in rec.INPUT_ARGS])
-    monkeypatch.setitem(rec._SEGMENT_SECONDS, "continuous", 1)
-    writer = rec._Writer(1, "continuous", LOCAL)
+    monkeypatch.setitem(rec._SEGMENT_SECONDS, mode, 1)
+    db.set_json("settings", {"recording": {"modes": {"1": mode}}})
+    if mode == "event":
+        rec.RECORDER.trigger(1, time.time())
+    writer = rec._Writer(1, mode, LOCAL)
     writer.manifest = f"ffconcat version 1.0\nfile 'file:{movie}'\n".encode()
     writer._record()
     rows = rec.list_segments(1, 0, time.time() + 60)
@@ -148,4 +152,32 @@ def test_real_segment_mux_and_playback(root, monkeypatch, tmp_path):
         assert float(info["format"]["duration"]) == pytest.approx(1, abs=0.1)
         subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-i", str(path), "-f", "null", "-"],
                        check=True, timeout=10)
-    assert not list(root.glob("*.part"))
+    assert not list(root.rglob("*.part"))
+
+@VIDEO
+def test_restart_preserves_completed_media_and_drains_writers(root, monkeypatch):
+    source = root.parent / "source.mp4"
+    subprocess.run([
+        "ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
+        "testsrc2=size=160x96:rate=10:duration=10", "-c:v", "libx264", "-threads", "1",
+        "-g", "10", "-bf", "0", str(source),
+    ], check=True, timeout=15)
+    monkeypatch.setattr(rec, "INPUT_ARGS", ["-re", "-i", str(source)])
+    db.set_json("settings", {"recording": {"modes": {"1": "continuous"}}})
+    relay = SimpleNamespace(auth_failed=False, local_url=lambda _: LOCAL)
+    recorder = rec.Recorder()
+    saved = _write(root, time.time() - 60)
+    try:
+        for _ in range(2):
+            recorder.start(relay)
+            deadline = time.monotonic() + 5
+            while not list((root / ".incoming").glob("*.part")) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert recorder.running
+            rec.cleanup()
+            assert len(list((root / ".incoming").glob("*.part"))) == 1
+    finally:
+        recorder.stop()
+    assert not recorder.running and not recorder._writers
+    assert not list(root.rglob("*.part"))
+    assert saved.is_file()

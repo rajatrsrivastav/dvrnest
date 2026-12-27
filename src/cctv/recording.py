@@ -54,6 +54,16 @@ def _root() -> Path:
     return root
 
 
+def _incoming() -> Path:
+    # Keep active files separate. A failed writer must not rescan days of
+    # completed video on every reconnect.
+    folder = _root() / ".incoming"
+    if folder.is_symlink():
+        raise OSError("Unsafe recording scratch directory")
+    folder.mkdir(mode=0o700, exist_ok=True)
+    return folder
+
+
 def init_db() -> None:
     """Run once under the application data lock before launching any writers."""
     with db.db() as conn:
@@ -77,6 +87,9 @@ def init_db() -> None:
         known = {row[0] for row in conn.execute("SELECT filename FROM recordings")}
     # A killed process can leave an unclosed .part, an orphaned rename or
     # a stale SQLite row. Only touch filenames in the recorder's namespace.
+    for path in _incoming().glob("*.part"):
+        if _NAME.fullmatch(path.name.removesuffix(".part")) and path.is_file() and not path.is_symlink():
+            path.unlink(missing_ok=True)
     for path in _root().iterdir():
         if path.is_symlink() or not path.is_file():
             continue
@@ -137,7 +150,7 @@ def _complete(path: Path, size: int) -> bool:
 
 def _publish(camera_id: int, mode: str, part: Path, start: float, end: float) -> None:
     """Move a finished segment into the index, atomically relative to alert promotion."""
-    path = part.with_suffix("")
+    path = _root() / part.with_suffix("").name
     if not _NAME.fullmatch(path.name) or part.is_symlink() or not 0 < end - start < 3600:
         raise ValueError("Invalid recording segment")
     size = part.stat().st_size
@@ -226,6 +239,7 @@ class _Writer:
         self.manifest = _input(url)
         self.stop = threading.Event()
         self.proc = None
+        self._launch = threading.Lock()
         self.state = "starting"
         self.last_progress = time.monotonic()
         self.thread = threading.Thread(target=self._run, daemon=True, name=f"record-{camera_id}")
@@ -246,14 +260,24 @@ class _Writer:
             self.stop.wait(delay)
             delay = min(30, delay * 2)
 
+    def request_stop(self) -> None:
+        self.stop.set()
+        with self._launch:
+            proc = self.proc
+            if proc and proc.poll() is None:
+                proc.terminate()
+
     def _record(self) -> None:
-        root = _root()
+        root = _incoming()
         prefix = f"rec_{uuid4().hex}_"
-        proc = subprocess.Popen(
-            _command(prefix, self.mode), cwd=root, stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=media_env(),
-        )
-        self.proc = proc
+        with self._launch:
+            if self.stop.is_set():
+                return
+            proc = subprocess.Popen(
+                _command(prefix, self.mode), cwd=root, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=media_env(),
+            )
+            self.proc = proc
         try:
             with proc.stdin:
                 proc.stdin.write(self.manifest)
@@ -287,17 +311,16 @@ class _Writer:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
+            proc.stdout.close()
             self.proc = None
             for part in root.glob(prefix + "*.part"):
-                part.unlink(missing_ok=True)
+                if _NAME.fullmatch(part.name.removesuffix(".part")):
+                    part.unlink(missing_ok=True)
 
 
 def _stop(writers: list[_Writer]) -> None:
     for writer in writers:
-        writer.stop.set()
-        proc = writer.proc
-        if proc and proc.poll() is None:
-            proc.terminate()
+        writer.request_stop()
     deadline = time.monotonic() + 3
     for writer in writers:
         writer.thread.join(timeout=max(0, deadline - time.monotonic()))
@@ -312,7 +335,8 @@ class Recorder:
 
     def __init__(self):
         self._relay = None
-        self._lock = threading.RLock()
+        self._lock = threading.Lock()
+        self._lifecycle = threading.RLock()
         self._writers: dict[int, _Writer] = {}
         self._stop = threading.Event()
         self._thread = None
@@ -322,22 +346,25 @@ class Recorder:
         return self._thread is not None and self._thread.is_alive()
 
     def start(self, relay) -> None:
-        self.stop()
-        with self._lock:
-            self._relay = relay
-            self._stop.clear()
-            self._thread = threading.Thread(target=self._monitor, name="recording", daemon=True)
-            self._thread.start()
+        with self._lifecycle:
+            self.stop()
+            with self._lock:
+                self._relay = relay
+                self._stop.clear()
+                self._thread = threading.Thread(target=self._monitor, name="recording", daemon=True)
+                self._thread.start()
 
     def stop(self) -> None:
-        self._stop.set()
-        if self._thread:
-            self._thread.join()
-            self._thread = None
-        with self._lock:
-            self._relay = None
-            _stop(list(self._writers.values()))
-            self._writers.clear()
+        with self._lifecycle:
+            self._stop.set()
+            if self._thread:
+                if self._thread.ident is not None:
+                    self._thread.join()
+                self._thread = None
+            with self._lock:
+                self._relay = None
+                _stop(list(self._writers.values()))
+                self._writers.clear()
 
     def _monitor(self) -> None:
         tick = 0

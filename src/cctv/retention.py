@@ -6,7 +6,7 @@ import threading
 import time
 from pathlib import Path
 
-from cctv import db
+from cctv import db, recording
 from cctv.paths import clips_dir, snapshots_dir
 
 log = logging.getLogger("cctv.retention")
@@ -54,6 +54,8 @@ def start_retention_loop(stop: threading.Event) -> threading.Thread:
             try:
                 settings = db.get_json("settings", {})
                 cleanup_once(int(settings.get("retention_days", 7)), float(settings.get("retention_gb", 10)))
+                if not recording.RECORDER.running:
+                    recording.cleanup()
             except Exception:
                 log.warning("Retention cleanup failed")
             stop.wait(300)
