@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
-from cctv import db, guard, recording
+from cctv import archive, db, evidence, guard, recording
 from cctv.recording import RECORDER
 from cctv.auth import (
     SESSION_COOKIE, SESSION_TTL_SECONDS, LoginGuard, hash_password, new_session_token, verify_password
@@ -27,7 +27,7 @@ from cctv.dvr import discover_channels
 from cctv.engine import ENGINE
 from cctv.forms import AccountBody, ArmBody, DVRBody, LineBody, LoginBody, SettingsBody, SetupBody, ZoneBody
 from cctv.go2rtc import Go2rtc
-from cctv.paths import clips_dir, snapshots_dir, data_dir, go2rtc_config_path
+from cctv.paths import data_dir, go2rtc_config_path
 from cctv.retention import start_retention_loop
 from cctv.secrets import (
     load_dvr_password, password_backend, store_dvr_password,
@@ -238,6 +238,7 @@ def _configure(body: DVRBody) -> dict:
     if isinstance(body, SetupBody):
         db.set_json("settings", SettingsBody().model_dump(exclude=set(_SECRET_FIELDS)))
         db.set_meta("dashboard_password_hash", hash_password(body.dashboard_password))
+    archive.reset()
     db.set_meta("dvr_auth_failed", "0")
     _start_runtime()
     return {"channels": result["channels"], "warning": result.get("warning")}
@@ -310,7 +311,10 @@ def logout(request: Request) -> JSONResponse:
 @app.get("/api/status")
 def status(request: Request) -> dict:
     user = require_auth(request)
-    return {**user, **ENGINE.status(), "recording": RECORDER.status(), "auth_failed": _blocked(), "stream_error": _stream_error}
+    blocked = _blocked()
+    return {**user, **ENGINE.status(), "recording": RECORDER.status(),
+            "archive": "blocked" if blocked else archive.status()["state"],
+            "auth_failed": blocked, "stream_error": _stream_error}
 
 
 @app.get("/api/settings")
@@ -476,9 +480,58 @@ def sightings(
 
 
 @app.get("/api/alerts")
-def alerts(request: Request) -> list[dict]:
+def alerts(request: Request, camera_id: int | None = None, object_type: str | None = None,
+           kind: str | None = None, start: float | None = None, end: float | None = None,
+           q: str | None = None) -> list[dict]:
     require_auth(request)
-    return _public_media(db.list_alerts())
+    return _public_media(evidence.alert_rows(camera_id, object_type, kind, start, end, q))
+
+
+@app.get("/api/alerts.csv")
+def download_alerts(request: Request, camera_id: int | None = None, object_type: str | None = None,
+                    kind: str | None = None, start: float | None = None, end: float | None = None,
+                    q: str | None = None) -> Response:
+    require_auth(request)
+    return evidence.csv_export(evidence.alert_rows(camera_id, object_type, kind, start, end, q, limit=10000))
+
+
+@app.get("/api/incident/{alert_id}")
+def incident(request: Request, alert_id: int) -> FileResponse:
+    require_auth(request)
+    return evidence.incident(alert_id)
+
+
+@app.get("/api/playback")
+def playback(request: Request, camera_id: int, start: float, end: float) -> dict:
+    require_auth(request)
+    return evidence.playback(camera_id, start, end)
+
+
+@app.get("/api/export")
+def export(request: Request, camera_id: int, start: float, end: float) -> FileResponse:
+    require_auth(request)
+    return evidence.export(camera_id, start, end)
+
+
+@app.post("/api/archive/probe")
+def archive_probe(request: Request, body: archive.ArchiveRequest) -> dict:
+    actor = require_admin(request)
+    with _exclusive():
+        if _blocked():
+            raise HTTPException(409, "Check the DVR device login before using playback.")
+        result = archive.probe(body, GO2RTC)
+        db.audit(actor, "Checked DVR playback support")
+        return {"archive": result["state"], "detail": result["detail"]}
+
+
+@app.post("/api/archive/play")
+def archive_play(request: Request, body: archive.ArchiveRequest) -> FileResponse:
+    actor = require_admin(request)
+    with _exclusive():
+        if _blocked():
+            raise HTTPException(409, "Check the DVR device login before using playback.")
+        db.audit(actor, "Requested DVR playback")
+        return archive.play(body, GO2RTC)
 
 
 @app.post("/api/alerts/{alert_id}/ack")
@@ -516,23 +569,9 @@ def _public_media(rows: list[dict], *, sightings: bool = False) -> list[dict]:
 
 
 @app.get("/api/media/{kind}/{record_id}")
-def media(kind: str, record_id: int, request: Request) -> FileResponse:
+def media(kind: str, record_id: int, request: Request, download: bool = False) -> FileResponse:
     require_auth(request)
-    queries = {
-        "sighting": "SELECT snapshot_path FROM sightings WHERE id=?",
-        "snapshot": "SELECT snapshot_path FROM alerts WHERE id=?",
-        "clip": "SELECT clip_path FROM alerts WHERE id=?",
-    }
-    if kind not in queries:
-        raise HTTPException(404, "Unknown media type")
-    with db.db() as conn:
-        row = conn.execute(queries[kind], (record_id,)).fetchone()
-    root = clips_dir() if kind == "clip" else snapshots_dir()
-    if row and row[0]:
-        path = Path(row[0])
-        if path.is_file() and not path.is_symlink() and path.resolve().parent == root.resolve():
-            return FileResponse(path, media_type="video/mp4" if kind == "clip" else "image/jpeg")
-    raise HTTPException(404, "Media unavailable or expired")
+    return evidence.media(kind, record_id, download)
 
 
 def _stream(channel: int, hd: bool) -> str | None:

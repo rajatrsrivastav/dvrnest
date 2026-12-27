@@ -67,6 +67,13 @@ class _Inputs:
         with self.lock:
             self.lock.wait_for(lambda: not self.active)
 
+    def reject_login(self) -> None:
+        with self.lock:
+            first = not self.rejected
+            self.rejected = True
+        if first:
+            self.on_rejection()
+
     def stream(self, name: str, sink: socket.socket):
         # Release admission as soon as the RTSP demuxer has opened. Holding
         # this lock for the entire stream would starve every other camera.
@@ -93,11 +100,7 @@ class _Inputs:
                     # Never log FFmpeg output. It can contain the input URL.
                     for line in proc.stderr:
                         if rejection_status(line):
-                            with self.lock:
-                                first = not self.rejected
-                                self.rejected = True
-                            if first:
-                                self.on_rejection()
+                            self.reject_login()
                             return
                         if line.startswith(b"Input #0"):
                             admission.close()
@@ -203,6 +206,12 @@ class Go2rtc:
 
     def local_url(self, channel: int) -> str:
         return f"rtsp://{LOOPBACK}:{self._ports[1]}/{self.stream_name(channel)}"
+
+    def login_gate(self) -> _Inputs:
+        # Archive requests hold the application's runtime lock. If the relay
+        # isn't running there's no competing live input, but the same failure
+        # callback still needs to fire.
+        return self._server.inputs if self._server else _Inputs({}, self._reject)
 
     def _reject(self):
         self.auth_failed = True
