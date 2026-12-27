@@ -61,6 +61,30 @@ def test_gate_serializes_logins_and_stops_on_rejection(monkeypatch, caplog):
     assert "placeholder" not in caplog.text
 
 
+@pytest.mark.parametrize("reason", [
+    b"Network is unreachable", b"Operation not permitted", b"Connection timed out", b"Connection refused",
+])
+def test_offline_live_input_can_reconnect(monkeypatch, reason):
+    source = dvr.rtsp_input("127.0.0.1", "test", secrets.token_hex(), 1, 1, 554)
+    gate = go2rtc._Inputs({"cam": source}, lambda: pytest.fail("Network loss is not a rejection"))
+    attempts = []
+
+    def fake_ffmpeg(command, **options):
+        attempts.append(command)
+        failed = len(attempts) == 1
+        proc = subprocess.CompletedProcess(command, int(failed))
+        proc.stdin = io.BytesIO()
+        proc.stderr = io.BytesIO(b"Connection failed: " + reason + b"\n" if failed else b"Input #0, concat\n")
+        proc.poll = lambda: proc.returncode
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", fake_ffmpeg)
+    for _ in range(2):
+        gate.stream("cam", None)
+        assert not gate.rejected and not gate.active and not gate.login.locked()
+    assert len(attempts) == 2 and gate.sources["cam"] == source
+
+
 def test_shutdown_waits_for_pending_rejection(monkeypatch):
     handling, persist, stopped = threading.Event(), threading.Event(), threading.Event()
 

@@ -31,7 +31,7 @@ def device(data_dir):
 
 
 @pytest.mark.parametrize("window", [
-    {"end": 0}, {"end": 121}, {"start": -1}, {"timezone": "../invalid"},
+    {"camera_id": 2**63}, {"end": 0}, {"end": 121}, {"start": -1}, {"timezone": "../invalid"},
     {"start": int(time.time()) + 10, "end": int(time.time()) + 20},
     {"start": 1710053999, "end": 1710054001, "timezone": "America/New_York"},
 ])
@@ -42,16 +42,34 @@ def test_reject_invalid_ranges(window):
 
 def test_playback_path_and_timezone(device):
     body, relay = device
-    manifest = archive._manifest(body)
+    manifest = archive._manifest(body, relay)
     assert manifest.count(b"\nfile ") == 1
     assert b"/cam/playback?channel=5&starttime=2024_01_01_00_00_00&endtime=2024_01_01_00_00_02" in manifest
     assert b"%40%3A%23%2F%27" in manifest
     body.timezone = "Asia/Kolkata"
-    assert b"starttime=2024_01_01_05_30_00" in archive._manifest(body)
+    assert b"starttime=2024_01_01_05_30_00" in archive._manifest(body, relay)
     db.update_camera(body.camera_id, enabled=0)
     with pytest.raises(HTTPException) as error:
         archive.probe(body, relay)
     assert error.value.status_code == 404
+
+
+def test_only_active_relay_reuses_saved_input(device, monkeypatch):
+    body, relay = device
+    relay.write_config("127.0.0.1", "synthetic", secrets.token_hex(), db.list_cameras(), 8554)
+    gate = go2rtc._Inputs(relay._sources, relay._reject)
+    relay._server = SimpleNamespace(inputs=gate)
+    reads = []
+    monkeypatch.setattr(archive, "load_dvr_password", lambda: reads.append(True))
+    assert b"/cam/playback?channel=5&" in archive._manifest(body, relay)
+    assert not reads
+    gate.close()
+    relay._server = None
+    with pytest.raises(HTTPException) as error:
+        archive.probe(body, relay)
+    assert reads == [True] and error.value.status_code == 409
+    assert "No connection attempted" in error.value.detail
+    assert not relay.auth_failed and db.get_meta("dvr_auth_failed") != "1"
 
 
 def _fake_source(monkeypatch, status):
@@ -72,6 +90,23 @@ def _fake_source(monkeypatch, status):
     monkeypatch.setenv("FFREPORT", "file=unsafe.log")
     monkeypatch.setattr(subprocess, "Popen", popen)
     return calls
+
+
+def test_network_failure_allows_later_explicit_probe(device, monkeypatch, caplog):
+    if not shutil.which("ffmpeg"):
+        pytest.skip("FFmpeg required")
+    body, relay = device
+    with monkeypatch.context() as network:
+        calls = _fake_source(network, "Network is unreachable")
+        with pytest.raises(HTTPException) as error:
+            archive.probe(body, relay)
+    assert len(calls) == 1 and error.value.status_code == 502
+    assert "rtsp://" not in error.value.detail + caplog.text
+    assert not relay.auth_failed and db.get_meta("dvr_auth_failed") != "1"
+    assert archive.status()["state"] == "unknown"
+    # Reconnecting to the network does not require a login change or rescan.
+    monkeypatch.setattr(dvr, "INPUT_ARGS", ["-f", "lavfi", "-i", "testsrc2=size=64x64:duration=1"])
+    assert archive.probe(body, relay)["state"] == "available"
 
 
 def test_unsupported_probe_only_once(device, monkeypatch):
@@ -128,6 +163,14 @@ def _check_video(body, relay):
                                 "-frames:v", "1", "-f", "rawvideo", "pipe:1"],
                                capture_output=True, timeout=10, check=True)
         assert check.stdout
+        # The fixture exceeds the requested window. Verify the resulting
+        # excerpt is bounded and has no audio or other tracks.
+        media = subprocess.run([
+            "ffprobe", "-v", "error", "-show_entries", "stream=codec_name,duration",
+            "-of", "csv=p=0", str(path),
+        ], capture_output=True, timeout=5, check=True)
+        codec, duration = media.stdout.strip().split(b",")
+        assert codec == b"h264" and float(duration) == pytest.approx(body.end - body.start, abs=0.1)
     finally:
         asyncio.run(response.background())
     assert not path.exists()

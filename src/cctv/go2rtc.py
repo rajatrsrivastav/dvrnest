@@ -207,6 +207,12 @@ class Go2rtc:
     def local_url(self, channel: int) -> str:
         return f"rtsp://{LOOPBACK}:{self._ports[1]}/{self.stream_name(channel)}"
 
+    def active_hd_input(self, channel: int) -> bytes | None:
+        """Private FFmpeg input for the active recorder, never a stopped configuration."""
+        if self._server is None or self._server.inputs.closed:
+            return None
+        return self._server.inputs.sources.get(self.stream_name(channel, hd=True))
+
     def login_gate(self) -> _Inputs:
         # Archive requests hold the application's runtime lock. If the relay
         # isn't running there's no competing live input, but the same failure

@@ -33,7 +33,7 @@ _MESSAGES = {
 
 
 class ArchiveRequest(Form):
-    camera_id: int = Field(gt=0)
+    camera_id: int = Field(gt=0, le=2**63 - 1)
     start: int = Field(ge=0)
     end: int
     timezone: str = Field(default="UTC", max_length=80)
@@ -60,24 +60,27 @@ def reset() -> None:
     db.set_meta("archive_state", "unknown")
 
 
-def _manifest(body: ArchiveRequest) -> bytes:
+def _manifest(body: ArchiveRequest, relay: Go2rtc) -> bytes:
     cam = db.get_camera(body.camera_id)
     if not cam or not cam["enabled"]:
         raise HTTPException(404, "Camera unavailable.")
-    user = db.get_meta("dvr_username")
-    password = load_dvr_password()
-    if not user or not password:
-        raise HTTPException(409, "DVR login unavailable. Update it locally in Settings.")
     zone = ZoneInfo(body.timezone or "UTC")
     start, end = (datetime.fromtimestamp(t, zone).strftime("%Y_%m_%d_%H_%M_%S")
                   for t in (body.start, body.end))
     channel = cam["channel"]
-    # Reuse the live-input escaping, FFmpeg login length checks and protocol allowlist.
-    try:
-        source = dvr.rtsp_input(db.get_meta("dvr_host"), user, password, channel, 0,
-                                int(db.get_meta("dvr_rtsp_port", "554")))
-    except (ValueError, TypeError):
-        raise HTTPException(409, "Check the saved DVR settings.") from None
+    # The runtime lock prevents recorder changes during playback. Reuse the
+    # active input so each excerpt does not prompt for Keychain access.
+    source = relay.active_hd_input(channel)
+    if source is None:
+        user = db.get_meta("dvr_username")
+        password = load_dvr_password()
+        if not user or not password:
+            raise HTTPException(409, "Saved DVR login unavailable locally. No connection attempted.")
+        try:
+            source = dvr.rtsp_input(db.get_meta("dvr_host"), user, password, channel, 0,
+                                    int(db.get_meta("dvr_rtsp_port", "554")))
+        except (ValueError, TypeError):
+            raise HTTPException(409, "Check the saved DVR settings.") from None
     live = f"/cam/realmonitor?channel={channel}&subtype=0".encode()
     if source.count(live) != 1:
         raise HTTPException(409, "This camera does not use a supported DVR path.")
@@ -104,7 +107,7 @@ def _read(body: ArchiveRequest, relay: Go2rtc, output: Path | None) -> bool:
         admission.callback(gate.login.release)
         if gate.closed or gate.rejected or relay.auth_failed or db.get_meta("dvr_auth_failed") == "1":
             raise HTTPException(409, "DVR login is paused. Check the device credentials in Settings.")
-        source = _manifest(body)
+        source = _manifest(body, relay)
         with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, env=dvr.media_env()) as process:
             timeout = threading.Timer(15 + (seconds if output else 0), process.kill)
@@ -162,7 +165,7 @@ def probe(body: ArchiveRequest, relay: Go2rtc) -> dict:
 
 
 def play(body: ArchiveRequest, relay: Go2rtc) -> FileResponse:
-    """Caller holds the runtime lock and requires a signed-in user."""
+    """Caller holds the runtime lock and requires admin."""
     if status()["state"] != "available":
         raise HTTPException(409, status()["detail"])
     if shutil.disk_usage(tempfile.gettempdir()).free < _MAX_BYTES + 1024**3:
