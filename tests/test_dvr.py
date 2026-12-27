@@ -1,6 +1,7 @@
 """Use only synthetic credentials and a local read-only RTSP fixture."""
 
 import hashlib
+import re
 import secrets
 import shutil
 import socket
@@ -132,22 +133,23 @@ class DigestRTSP(socketserver.StreamRequestHandler):
                 extra = "Public: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN\r\n"
             elif method == "DESCRIBE":
                 self.server.sessions += 1
+                self.server.paths.append(uri.partition("/cam/")[2])
                 extra = f"Content-Type: application/sdp\r\nContent-Base: {uri}/\r\n"
                 body = ("v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=Test\r\nt=0 0\r\n"
-                        "m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=control:track1\r\n")
+                        "m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=framerate:25\r\na=control:track1\r\n")
             elif method == "SETUP":
                 extra = "Session: 1234\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n"
             elif method == "PLAY":
-                extra = "Session: 1234\r\n"
+                extra = f"Session: 1234\r\nRTP-Info: url={uri.rstrip('/')}/track1;seq=1;rtptime=90000\r\n"
             response = (f"RTSP/1.0 {code}\r\nCSeq: {headers['cseq']}\r\n{extra}"
                         f"Content-Length: {len(body)}\r\n\r\n{body}")
             self.wfile.write(response.encode())
             if method == "PLAY" and code == "200 OK":
                 seq = 1
-                for frame in range(180):
-                    for nal in self.server.nals:
-                        marker = 0x80 if nal[0] & 31 == 5 else 0
-                        data = struct.pack("!BBHII", 0x80, 96 | marker, seq, frame * 3600, 72) + nal
+                for frame, nals in enumerate(self.server.frames):
+                    for index, nal in enumerate(nals):
+                        marker = 0x80 if index == len(nals) - 1 else 0
+                        data = struct.pack("!BBHII", 0x80, 96 | marker, seq, 90000 + frame * 3600, 72) + nal
                         self.wfile.write(struct.pack("!BBH", 36, 0, len(data)) + data)
                         seq += 1
                     if self.server.finished.wait(0.04):
@@ -160,12 +162,23 @@ def _prepare(server):
     server.nonce = secrets.token_hex(16)
     server.password = secrets.token_hex(16) + "@:/#"
     server.failures = server.sessions = 0
+    server.paths = []
     server.finished = threading.Event()
-    frame = subprocess.check_output([
-        "ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "color=size=64x64",
-        "-frames:v", "1", "-c:v", "libx264", "-f", "h264", "pipe:1",
+    # Encode real consecutive access units. The old single repeated IDR had
+    # reorder delay in its SPS but no decode timeline. Some FFmpeg versions
+    # could decode the picture yet failed to copy packet 1 into MPEG-TS.
+    stream = subprocess.check_output([
+        "ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=25",
+        "-frames:v", "300", "-c:v", "libx264", "-threads", "1", "-tune", "zerolatency",
+        "-bf", "0", "-g", "10", "-x264-params", "aud=1:slice-max-size=1100", "-f", "h264", "pipe:1",
     ])
-    server.nals = [n for n in frame.replace(b"\0\0\0\1", b"\0\0\1").split(b"\0\0\1") if n]
+    server.frames = []
+    for nal in re.split(rb"\x00{2,3}\x01", stream):
+        if nal:
+            if nal[0] & 31 == 9:  # access unit delimiter
+                server.frames.append([])
+            server.frames[-1].append(nal)
+    assert len(server.frames) == 300
 
 
 @contextmanager
@@ -220,7 +233,7 @@ def test_recorder_rejecting_out_of_range_channel(monkeypatch, code):
 def test_digest_recorder_interleaved_video():
     """Exercise the simulator even when the runner cannot bind a TCP port.
 
-    A separate stdlib client authenticates, plays, and decodes the first frame.
+    A separate stdlib client authenticates, plays, and decodes a group of pictures.
     test_real_ffprobe_digest is the production-client integration test.
     """
     if not shutil.which("ffmpeg"):
@@ -255,13 +268,23 @@ def test_digest_recorder_interleaved_video():
                 if length:
                     assert b"m=video" in reader.read(length)
             stream = bytearray()
-            for _ in server.nals:
-                marker, channel, size = struct.unpack("!BBH", reader.read(4))
-                assert marker == 36 and channel == 0
-                stream.extend(b"\0\0\0\1" + reader.read(size)[12:])
+            for frame, nals in enumerate(server.frames[:12]):
+                for index, _ in enumerate(nals):
+                    marker, channel, size = struct.unpack("!BBH", reader.read(4))
+                    assert marker == 36 and channel == 0
+                    packet = reader.read(size)
+                    assert struct.unpack("!I", packet[4:8])[0] == 90000 + frame * 3600
+                    assert bool(packet[1] & 0x80) == (index == len(nals) - 1)
+                    stream.extend(b"\0\0\0\1" + packet[12:])
             assert server.sessions == 1 and server.failures == 0
         finally:
             server.finished.set()
             thread.join(timeout=2)
-    subprocess.run(["ffmpeg", "-v", "error", "-f", "h264", "-i", "pipe:0", "-f", "null", "-"],
-                   input=stream, check=True, capture_output=True)
+    # Check the actual stream-copy step, not just the more forgiving decoder.
+    mux = subprocess.run([
+        "ffmpeg", "-v", "error", "-f", "h264", "-i", "pipe:0", "-c:v", "copy", "-muxdelay", "0",
+        "-f", "mpegts", "pipe:1",
+    ], input=stream, check=True, capture_output=True, timeout=10)
+    assert mux.stdout.startswith(b"G")
+    subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-i", "pipe:0", "-f", "null", "-"],
+                   input=mux.stdout, check=True, capture_output=True, timeout=10)

@@ -12,7 +12,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from cctv import go2rtc
+from cctv import dvr, go2rtc
 from test_dvr import recorder
 
 
@@ -101,6 +101,34 @@ def test_internal_http_requires_authorization():
         assert b"403" in client.recv(1024)
 
 
+def test_digest_source_produces_transport_stream():
+    """Catch a producer failure directly, before go2rtc can mask EOF as RTSP 404."""
+    with recorder() as server:
+        host, port = server.server_address
+        source = dvr.rtsp_input(host, "test", server.password, 1, 1, port)
+        gate = go2rtc._Inputs({"cam": source}, lambda: None)
+        client, sink = socket.socketpair()
+
+        def produce():
+            with sink:
+                gate.stream("cam", sink)
+
+        thread = threading.Thread(target=produce)
+        with client:
+            client.settimeout(10)
+            thread.start()
+            try:
+                # A short prefix is enough to see the PAT, PMT and video PES.
+                data = client.recv(188 * 12, socket.MSG_WAITALL)
+                assert len(data) == 188 * 12, "FFmpeg source ended without producing MPEG-TS"
+                assert data[::188] == b"G" * 12
+                assert server.sessions == 1 and server.failures == 0
+            finally:
+                gate.close()
+                thread.join(timeout=3)
+                assert not thread.is_alive()
+
+
 def test_live_relay_with_two_readers(data_dir, monkeypatch):
     binary = Path(__file__).resolve().parents[1] / "vendor" / "go2rtc"
     if not binary.exists() or not shutil.which("ffprobe"):
@@ -180,7 +208,7 @@ def test_offline_relay_hevc_to_h264(tmp_path):
         pytest.skip("go2rtc and FFmpeg required")
     subprocess.run([
         "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x96:rate=10",
-        "-t", "2", "-threads", "1", "-c:v", "libx265", "-f", "mpegts", "pattern.ts",
+        "-t", "4", "-threads", "1", "-c:v", "libx265", "-f", "mpegts", "pattern.ts",
     ], cwd=tmp_path, check=True, capture_output=True)
     relay = go2rtc.Go2rtc()
     relay.write_config("127.0.0.1", "fixture", secrets.token_hex(8), [{"channel": 1}])
@@ -197,12 +225,14 @@ def test_offline_relay_hevc_to_h264(tmp_path):
         try:
             with proc.stdin:
                 proc.stdin.write(json.dumps(cfg).encode())
-            # Require H.264 decoding and one complete RGB frame.
+            # The producer remains open. Avoid frame-thread buffering on
+            # high-core-count hosts, supply enough HEVC frames to drain the
+            # encoder and bound cold startup while requiring real RGB output.
             decoded = subprocess.run([
-                "ffmpeg", "-v", "error", "-c:v", "h264", "-analyzeduration", "100000",
+                "ffmpeg", "-v", "error", "-threads", "1", "-c:v", "h264", "-analyzeduration", "100000",
                 "-probesize", "8192", "-i", "pipe:0", "-frames:v", "1", "-pix_fmt", "rgb24",
                 "-f", "rawvideo", "pipe:1",
-            ], stdin=proc.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8, check=True)
+            ], stdin=proc.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15, check=True)
             assert len(decoded.stdout) == 96 * 96 * 3
         finally:
             go2rtc._terminate(proc)
