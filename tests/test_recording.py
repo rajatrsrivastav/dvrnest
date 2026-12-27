@@ -97,6 +97,28 @@ def test_storage_limits_and_crash_recovery(root, tmp_path):
     assert not rec.list_segments(1, now - 90, now)
 
 
+def test_expired_pre_roll_does_not_evict_a_saved_incident(root):
+    now = time.time()
+    db.set_json("settings", {"recording": {"modes": {"1": "event"}}})
+    size = 60 * 1024**2
+    incident = _write(root, now - 600, "event", size=size)
+    rec.RECORDER.trigger(1, now - 595)
+    expired = _write(root, now - 100, "event", size=size)
+    rec.cleanup(rec.RecordingSettings(event_gb=0.1))
+    assert incident.is_file() and not expired.exists()
+    assert len(rec.list_segments(1, now - 700, now)) == 1
+
+
+def test_truncated_recording_is_not_served_or_kept_in_index(root):
+    now = time.time()
+    path = _write(root, now - 60)
+    row, = rec.list_segments(1, now - 90, now)
+    path.write_bytes(b"truncated")
+    assert rec.segment_path(row["id"]) is None
+    rec.init_db()
+    assert not rec.list_segments(1, now - 90, now)
+
+
 def test_low_disk_stops_and_resumes_only_enabled_cameras(root, monkeypatch):
     db.set_json("settings", {"recording": {"modes": {"2": "continuous"}}})
     recorder = rec.Recorder()
@@ -118,19 +140,19 @@ def test_low_disk_stops_and_resumes_only_enabled_cameras(root, monkeypatch):
 
 
 @VIDEO
-@pytest.mark.parametrize("mode", ["continuous", "event"])
-def test_real_segment_mux_and_playback(root, monkeypatch, tmp_path, mode):
+@pytest.mark.parametrize(("mode", "b_frames"), [("continuous", "2"), ("event", "0")])
+def test_real_segment_mux_and_playback(root, monkeypatch, tmp_path, mode, b_frames):
     movie = tmp_path / "test.mp4"
     subprocess.run([
         "ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
-        "testsrc2=size=160x96:rate=10:duration=4", "-c:v", "libx264", "-threads", "1",
-        "-g", "10", "-bf", "0", str(movie),
+        "testsrc2=size=160x96:rate=40:duration=1", "-c:v", "libx264", "-threads", "1",
+        "-g", "10", "-bf", b_frames, str(movie),
     ], check=True, timeout=15)
     # Keep the production concat reader, muxer, index and playback lookup.
-    # Only the local test file protocol replaces the relay socket.
+    # The one-second file stays within the writer's wall-clock skew tolerance.
     monkeypatch.setattr(rec, "INPUT_ARGS", [arg.replace("pipe,rtsp,rtp,tcp", "pipe,file")
                                            for arg in rec.INPUT_ARGS])
-    monkeypatch.setitem(rec._SEGMENT_SECONDS, mode, 1)
+    monkeypatch.setitem(rec._SEGMENT_SECONDS, mode, 0.25)
     db.set_json("settings", {"recording": {"modes": {"1": mode}}})
     if mode == "event":
         rec.RECORDER.trigger(1, time.time())
@@ -140,6 +162,7 @@ def test_real_segment_mux_and_playback(root, monkeypatch, tmp_path, mode):
     rows = rec.list_segments(1, 0, time.time() + 60)
     assert len(rows) == 4
     for i, row in enumerate(rows):
+        assert row["end"] - row["start"] == pytest.approx(0.25, abs=0.01)
         if i:
             assert row["start"] == pytest.approx(rows[i - 1]["end"], abs=0.01, rel=0)
         path = rec.segment_path(row["id"])
@@ -149,7 +172,7 @@ def test_real_segment_mux_and_playback(root, monkeypatch, tmp_path, mode):
         ], timeout=5)
         info = json.loads(result)
         assert info["streams"] == [{"codec_name": "h264"}]
-        assert float(info["format"]["duration"]) == pytest.approx(1, abs=0.1)
+        assert float(info["format"]["duration"]) == pytest.approx(0.25, abs=0.01)
         subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-i", str(path), "-f", "null", "-"],
                        check=True, timeout=10)
     assert not list(root.rglob("*.part"))

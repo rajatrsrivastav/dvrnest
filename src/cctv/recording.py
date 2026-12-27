@@ -24,6 +24,7 @@ from cctv.dvr import INPUT_ARGS, media_env
 from cctv.paths import data_dir
 
 log = logging.getLogger("cctv.recording")
+_CLEANUP_LOCK = threading.Lock()
 _GIB = 1024**3
 _SEGMENT_SECONDS = {"continuous": 60, "event": 10}
 _NAME = re.compile(r"rec_[a-f0-9]{32}_[0-9]{6,}\.mp4")
@@ -84,7 +85,7 @@ def init_db() -> None:
         );
         CREATE INDEX IF NOT EXISTS window_lookup ON recording_windows(camera_id, end);
         """)
-        known = {row[0] for row in conn.execute("SELECT filename FROM recordings")}
+        known = dict(conn.execute("SELECT filename,bytes FROM recordings"))
     # A killed process can leave an unclosed .part, an orphaned rename or
     # a stale SQLite row. Only touch filenames in the recorder's namespace.
     for path in _incoming().glob("*.part"):
@@ -95,8 +96,8 @@ def init_db() -> None:
             continue
         if not _NAME.fullmatch(path.name.removesuffix(".part")):
             continue
-        if path.name in known:
-            known.remove(path.name)
+        if _NAME.fullmatch(path.name) and known.get(path.name) == path.stat().st_size:
+            del known[path.name]
         else:
             path.unlink(missing_ok=True)
     if known:
@@ -118,12 +119,14 @@ def list_segments(camera_id: int | None, start: float, end: float) -> list[dict]
 
 def segment_path(segment_id: int) -> Path | None:
     with db.db() as conn:
-        row = conn.execute("SELECT filename FROM recordings WHERE id=? AND visible=1", (segment_id,)).fetchone()
+        row = conn.execute("SELECT filename,bytes FROM recordings WHERE id=? AND visible=1", (segment_id,)).fetchone()
     if not row or not _NAME.fullmatch(row[0]):
         return None
     try:
         path = _root() / row[0]
-        return path if not path.is_symlink() and path.is_file() else None
+        if not path.is_symlink() and path.is_file() and path.stat().st_size == row[1]:
+            return path
+        return None
     except OSError:
         return None
 
@@ -170,8 +173,15 @@ def _publish(camera_id: int, mode: str, part: Path, start: float, end: float) ->
 
 def cleanup(settings: RecordingSettings | None = None) -> None:
     """Apply each independent storage budget, including unpublished pre-roll."""
-    settings = settings or _settings()
+    # Startup and shutdown can briefly overlap the recorder's maintenance
+    # task with the ordinary retention loop. Don't spend the same excess twice.
+    with _CLEANUP_LOCK:
+        _cleanup(settings or _settings())
+
+
+def _cleanup(settings: RecordingSettings) -> None:
     now = time.time()
+    buffer_cutoff = now - settings.pre_seconds - 15
     root = _root()
     # Leave a little slack for event detection latency. Alert windows remain
     # until even a delayed, keyframe-aligned segment should have closed.
@@ -180,9 +190,13 @@ def cleanup(settings: RecordingSettings | None = None) -> None:
     for mode in _SEGMENT_SECONDS:
         cutoff = now - getattr(settings, mode + "_days") * 86400
         limit = int(getattr(settings, mode + "_gb") * _GIB)
+        # Exclude already-expired pre-roll before sizing the eviction. A
+        # newer, stale buffer must never displace an older saved incident.
         with db.db() as conn:
             used = conn.execute(
-                "SELECT COALESCE(SUM(bytes),0) FROM recordings WHERE mode=?", (mode,)
+                """SELECT COALESCE(SUM(bytes),0) FROM recordings
+                   WHERE mode=? AND end>=? AND (visible=1 OR end>=?)""",
+                (mode, cutoff, buffer_cutoff),
             ).fetchone()[0]
         # Delete in small oldest-first batches so changing retention on a
         # large installation does not monopolize the shared database lock.
@@ -194,19 +208,20 @@ def cleanup(settings: RecordingSettings | None = None) -> None:
                        WHERE mode=? AND (end,id)>(?,?)
                        AND (end<? OR (visible=0 AND end<?) OR ?)
                        ORDER BY end,id LIMIT 100""",
-                    (mode, *after, cutoff, now - settings.pre_seconds - 15, used > limit),
+                    (mode, *after, cutoff, buffer_cutoff, used > limit),
                 ).fetchall()
                 for row in rows:
                     after = (row["end"], row["id"])
                     expired = row["end"] < cutoff or (
-                        not row["visible"] and row["end"] < now - settings.pre_seconds - 15
+                        not row["visible"] and row["end"] < buffer_cutoff
                     )
                     if not expired and used <= limit:
                         continue
                     if _NAME.fullmatch(row["filename"]):
                         (root / row["filename"]).unlink(missing_ok=True)
                     conn.execute("DELETE FROM recordings WHERE id=?", (row["id"],))
-                    used -= row["bytes"]
+                    if not expired:
+                        used -= row["bytes"]
             if len(rows) < 100:
                 break
 
@@ -225,6 +240,9 @@ def _command(prefix: str, mode: str) -> list[str]:
     return [
         "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", *INPUT_ARGS,
         "-map", "0:v:0", "-c:v", "copy", "-an", "-map_metadata", "-1",
+        # Let MP4 represent decode preroll via edit lists. Otherwise the
+        # muxer adds B-frame delay to the first CSV duration and seek offset.
+        "-avoid_negative_ts", "disabled",
         "-f", "segment", "-segment_format", "mp4", "-reset_timestamps", "1",
         "-segment_format_options", "movflags=+faststart",
         "-segment_time", str(_SEGMENT_SECONDS[mode]), "-segment_list", "pipe:1",
@@ -291,13 +309,13 @@ class _Writer:
                         raise ValueError("Invalid manifest")
                     duration = float(last) - float(first)
                     if not math.isfinite(duration) or duration <= 0:
-                        continue
+                        raise ValueError("Invalid recording duration")
                     part = root / filename
                     # Anchor to completion of the first segment, not process
                     # launch (RTSP startup can take seconds). Align adjacent
                     # segments but preserve a genuine outage or clock change.
                     start = part.stat().st_mtime - duration
-                    if previous is not None and start - previous < 2:
+                    if previous is not None and abs(start - previous) < 2:
                         start = previous
                     previous = start + duration
                     _publish(self.camera_id, self.mode, part, start, previous)
