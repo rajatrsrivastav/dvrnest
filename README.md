@@ -1,6 +1,6 @@
 # DVRNest
 
-**A local CCTV dashboard for CP Plus and Dahua-style DVRs.** Watch live cameras in a browser, search object sightings and receive alerts when someone enters a zone or crosses a line. Video analysis runs on a Mac or Linux computer you control.
+**A local CCTV dashboard for CP Plus and Dahua-style DVRs.** Watch live cameras, record selected sub-streams, review a day of footage and export incidents from your browser. Video analysis runs on a Mac or Linux computer you control.
 
 [Architecture](docs/architecture.md) · [Operator guide](docs/operations.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [License](LICENSE)
 
@@ -15,10 +15,13 @@ You can view the dashboard remotely over a private network. See [deployment opti
 - A multi-camera grid with WebRTC playback, MSE fallback and an HD single-camera view.
 - Local object detection and temporary track numbers. No face recognition or identity matching.
 - Editable zones, line crossings, occupancy, loitering, crowd, offline and tamper alerts.
-- Searchable sightings, snapshots, short event clips, acknowledgement and a daily timeline.
-- Per-camera object filters, schedules, storage limits and optional Telegram or HTTPS webhook delivery.
+- Optional continuous or alert-triggered local recording per camera, off by default. Each mode has its own storage budget.
+- A playback timeline with camera and date selection, alert and sighting markers, seeking and speed controls.
+- Downloadable snapshots, short clips, incident ZIPs, filtered alert CSVs and H.264 exports of up to 30 minutes.
+- Administrator and viewer accounts, a local audit history and a Health page for storage, camera and detector status.
+- Per-camera object filters, schedules and optional Telegram or HTTPS webhook delivery with retry status.
 
-DVRNest reads live video only. It cannot configure your recorder, replay its archive or recover events from periods when the monitoring host was down. Object labels can be wrong. Review the evidence before acting on an alert.
+DVRNest never changes recorder settings or footage. Administrators can [test short read-only archive excerpts](docs/operations.md#check-dvr-archive-playback) on compatible DVRs. This cannot fill gaps in local analysis. Hardware support and clock alignment must be verified at the site. Object labels can be wrong. Review the evidence before acting on an alert.
 
 ## Quick start
 
@@ -41,6 +44,12 @@ Setup downloads Python packages, go2rtc and the default detector weights. The fi
 4. Leave the terminal running or [enable the user service](docs/operations.md#autostart-and-moving-to-linux). Ctrl+C stops a foreground server.
 
 Keep the dashboard on loopback. Never forward the dashboard, RTSP or relay ports to the public internet. Video stays on the host and connected viewers by default. Enabling external notifications can send snapshots outside your network.
+
+## Review a recording
+
+In **Settings → Recording**, choose **Continuous** or **On alert** for a camera and save. Check **Health** for recording status and available disk space. Once a segment closes, open **Playback**, choose the camera and date, then select a recorded interval. **Alerts** and **Sightings** also provide time-specific playback links. See the [operator guide](docs/operations.md#record-and-review-video) for retention, formats and exports.
+
+The upgrade has been exercised with generated video and temporary accounts. Real-device archive support, HD recovery, on-site rule tests, full-load performance and phone rendering still need validation. The two-reader relay and other TCP tests require a runner that permits loopback sockets.
 
 ## Project layout
 
