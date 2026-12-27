@@ -81,7 +81,8 @@ def _start_runtime() -> None:
     try:
         password = load_dvr_password()
         if not password:
-            _stream_error = "DVR password unavailable. Update it in Settings."
+            _stream_error = ("This computer could not read the saved DVR login. No login was attempted. "
+                             "An administrator can retry in Settings on the DVR network.")
             return
         GO2RTC.write_config(db.get_meta("dvr_host"), db.get_meta("dvr_username"), password,
                             db.list_cameras(), port=int(db.get_meta("dvr_rtsp_port", "554")))
@@ -231,7 +232,17 @@ def _configure(body: DVRBody) -> dict:
         raise HTTPException(502, result["error"] or "No camera returned video.")
     # Fail closed if interrupted while updating the device identity.
     db.set_meta("dvr_auth_failed", "1")
-    store_dvr_password(password)
+    if body.dvr_password:
+        store_dvr_password(password)
+    if not same_recorder and not isinstance(body, SetupBody):
+        # Channel numbers can be reused on a different recorder. A previous
+        # opt-in to recording must not silently apply to unrelated cameras.
+        settings = db.get_json("settings", {})
+        if "recording" in settings:
+            settings["recording"]["modes"] = {}
+            db.set_json("settings", settings)
+        with db.db() as conn:
+            conn.execute("DELETE FROM recording_windows")
     db.set_meta("dvr_host", body.dvr_host)
     db.set_meta("dvr_username", username)
     db.set_meta("dvr_rtsp_port", str(body.dvr_rtsp_port))

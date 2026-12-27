@@ -110,3 +110,42 @@ def test_settings_do_not_reopen_keychain_after_denial(local, data_dir, monkeypat
     assert vault.load_dvr_password()
     assert local.get("/api/settings").json()["password_backend"] == "keychain"
     assert lookup.call_count == 2
+
+
+def test_offsite_rescan_preserves_saved_login_and_recording(local, monkeypatch):
+    cfg = {"modes": {"1": "event"}, "event_days": 5}
+    assert local.post("/api/settings", json={"recording": cfg}).is_success
+    store = Mock()
+    monkeypatch.setattr(server, "store_dvr_password", store)
+    same = {"dvr_host": "127.0.0.1"}
+    server.discover_channels.return_value = dict(ok=False, channels=[], auth_failed=False, error="Offline")
+    assert local.post("/api/dvr", json=same).status_code == 502
+    status = local.get("/api/status").json()
+    assert not status["auth_failed"]
+    assert len(status["cameras"]) == 2
+    assert local.get("/api/settings").json()["dvr_password_set"]
+    assert server.discover_channels.call_count == 2
+    server.discover_channels.return_value = dict(ok=True, channels=[1, 2], auth_failed=False)
+    assert local.post("/api/dvr", json=same).is_success
+    store.assert_not_called()
+    assert local.get("/api/settings").json()["recording"]["modes"] == cfg["modes"]
+
+    # A different endpoint needs its own explicit recording choices.
+    result = local.post("/api/dvr", json={**same, "dvr_rtsp_port": 8554,
+                                        "dvr_username": secrets.token_hex(), "dvr_password": secrets.token_hex()})
+    assert result.is_success and store.call_count == 1
+    recording = local.get("/api/settings").json()["recording"]
+    assert recording["modes"] == {} and recording["event_days"] == 5
+
+
+def test_local_login_unavailable_does_not_flag_rejection(data_dir, monkeypatch):
+    db.set_meta("dashboard_password_hash", "configured")
+    db.set_meta("dvr_host", "127.0.0.1")
+    monkeypatch.setattr(server, "_stream_error", None)
+    monkeypatch.setattr(server, "load_dvr_password", lambda: None)
+    start = Mock()
+    monkeypatch.setattr(server.GO2RTC, "start", start)
+    server._start_runtime()
+    start.assert_not_called()
+    assert not server._blocked()
+    assert "No login was attempted" in server._stream_error
