@@ -165,3 +165,13 @@ def test_event_buffer_to_viewer_export_over_private_https(operator, tmp_path, mo
     assert operator.delete("/api/users/reviewer").is_success
     assert viewer.get(url).status_code == 401
     assert viewer.get("/api/export", params=interval).status_code == 401
+
+
+def test_database_id_bounds_and_exclusive_search_end(operator):
+    oversized = 2**63
+    for url in (f"media/recording/{oversized}", f"incident/{oversized}", f"alerts?camera_id={oversized}",
+                f"playback?camera_id={oversized}&start=1&end=2", f"export?camera_id={oversized}&start=1&end=2"):
+        assert operator.get("/api/" + url).status_code == 422
+    db.open_sighting(1, 17, "person", 120)
+    assert not operator.get("/api/sightings?start=60&end=120").json()
+    assert len(operator.get("/api/sightings?start=120&end=180").json()) == 1

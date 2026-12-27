@@ -25,7 +25,9 @@ from cctv.auth import (
 )
 from cctv.dvr import discover_channels
 from cctv.engine import ENGINE
-from cctv.forms import AccountBody, ArmBody, DVRBody, LineBody, LoginBody, SettingsBody, SetupBody, ZoneBody
+from cctv.forms import (
+    AccountBody, ArmBody, DVRBody, LineBody, LoginBody, RowID, SettingsBody, SetupBody, ZoneBody,
+)
 from cctv.go2rtc import Go2rtc
 from cctv.notify import destination_update
 from cctv.paths import data_dir, go2rtc_config_path
@@ -439,7 +441,7 @@ def cameras(request: Request) -> list[dict]:
 
 
 @app.get("/api/cameras/{camera_id}/zones")
-def get_zones(camera_id: int, request: Request) -> list[dict]:
+def get_zones(camera_id: RowID, request: Request) -> list[dict]:
     require_auth(request)
     return db.list_zones(camera_id)
 
@@ -453,7 +455,7 @@ def save_zone(body: ZoneBody, request: Request) -> dict:
 
 
 @app.delete("/api/zones/{zone_id}")
-def remove_zone(zone_id: int, request: Request) -> dict:
+def remove_zone(zone_id: RowID, request: Request) -> dict:
     actor = require_admin(request)
     db.delete_zone(zone_id)
     db.audit(actor, "Removed zone")
@@ -461,7 +463,7 @@ def remove_zone(zone_id: int, request: Request) -> dict:
 
 
 @app.get("/api/cameras/{camera_id}/lines")
-def get_lines(camera_id: int, request: Request) -> list[dict]:
+def get_lines(camera_id: RowID, request: Request) -> list[dict]:
     require_auth(request)
     return db.list_lines(camera_id)
 
@@ -475,7 +477,7 @@ def save_line(body: LineBody, request: Request) -> dict:
 
 
 @app.delete("/api/lines/{line_id}")
-def remove_line(line_id: int, request: Request) -> dict:
+def remove_line(line_id: RowID, request: Request) -> dict:
     actor = require_admin(request)
     db.delete_line(line_id)
     db.audit(actor, "Removed line")
@@ -485,7 +487,7 @@ def remove_line(line_id: int, request: Request) -> dict:
 @app.get("/api/sightings")
 def sightings(
     request: Request,
-    camera_id: int | None = None,
+    camera_id: RowID | None = None,
     object_type: str | None = None,
     q: str | None = None,
     start: float | None = None,
@@ -496,7 +498,7 @@ def sightings(
 
 
 @app.get("/api/alerts")
-def alerts(request: Request, camera_id: int | None = None, object_type: str | None = None,
+def alerts(request: Request, camera_id: RowID | None = None, object_type: str | None = None,
            kind: str | None = None, start: float | None = None, end: float | None = None,
            q: str | None = None) -> list[dict]:
     require_auth(request)
@@ -504,7 +506,7 @@ def alerts(request: Request, camera_id: int | None = None, object_type: str | No
 
 
 @app.get("/api/alerts.csv")
-def download_alerts(request: Request, camera_id: int | None = None, object_type: str | None = None,
+def download_alerts(request: Request, camera_id: RowID | None = None, object_type: str | None = None,
                     kind: str | None = None, start: float | None = None, end: float | None = None,
                     q: str | None = None) -> Response:
     require_auth(request)
@@ -512,19 +514,19 @@ def download_alerts(request: Request, camera_id: int | None = None, object_type:
 
 
 @app.get("/api/incident/{alert_id}")
-def incident(request: Request, alert_id: int) -> FileResponse:
+def incident(request: Request, alert_id: RowID) -> FileResponse:
     require_auth(request)
     return evidence.incident(alert_id)
 
 
 @app.get("/api/playback")
-def playback(request: Request, camera_id: int, start: float, end: float) -> dict:
+def playback(request: Request, camera_id: RowID, start: float, end: float) -> dict:
     require_auth(request)
     return evidence.playback(camera_id, start, end)
 
 
 @app.get("/api/export")
-def export(request: Request, camera_id: int, start: float, end: float) -> FileResponse:
+def export(request: Request, camera_id: RowID, start: float, end: float) -> FileResponse:
     require_auth(request)
     return evidence.export(camera_id, start, end)
 
@@ -551,7 +553,7 @@ def archive_play(request: Request, body: archive.ArchiveRequest) -> FileResponse
 
 
 @app.post("/api/alerts/{alert_id}/ack")
-def ack(alert_id: int, request: Request) -> dict:
+def ack(alert_id: RowID, request: Request) -> dict:
     actor = require_admin(request)
     db.ack_alert(alert_id)
     db.audit(actor, "Acknowledged alert")
@@ -585,7 +587,7 @@ def _public_media(rows: list[dict], *, sightings: bool = False) -> list[dict]:
 
 
 @app.get("/api/media/{kind}/{record_id}")
-def media(kind: str, record_id: int, request: Request, download: bool = False) -> FileResponse:
+def media(kind: str, record_id: RowID, request: Request, download: bool = False) -> FileResponse:
     require_auth(request)
     return evidence.media(kind, record_id, download)
 
@@ -692,16 +694,17 @@ async def websocket(ws: WebSocket) -> None:
     ENGINE.subscribe(bridge)
     try:
         while True:
-            if loop.time() >= check:
+            try:
+                message = await asyncio.wait_for(queue.get(), timeout=15)
+            except asyncio.TimeoutError:
+                message = None
+            # The session may have expired or been revoked while the queue was idle.
+            if loop.time() >= check or message is None or message.get("type") != "overlay":
                 if not _authorized(ws):
                     await ws.close(code=4401)
                     return
                 check = loop.time() + 5
-            try:
-                message = await asyncio.wait_for(queue.get(), timeout=15)
-                await ws.send_json(message)
-            except asyncio.TimeoutError:
-                await ws.send_json({"type": "ping", "status": ENGINE.status()})
+            await ws.send_json(message if message is not None else {"type": "ping", "status": ENGINE.status()})
     except WebSocketDisconnect:
         pass
     finally:

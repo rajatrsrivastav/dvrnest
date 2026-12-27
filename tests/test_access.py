@@ -55,3 +55,33 @@ def test_upgrade_and_permissions(data_dir):
     audit = admin.get("/api/audit").text
     assert "Changed dashboard settings" in audit and "Signed in" in audit
     assert old not in audit and new not in audit and new not in admin.get("/api/users").text
+
+
+def test_viewer_removal_stops_pending_alerts(data_dir, monkeypatch):
+    import threading
+
+    from cctv.app import ENGINE
+    from cctv.auth import SESSION_COOKIE
+
+    admin, viewer = dashboard(), dashboard()
+    token = secrets.token_hex()
+    db.create_session(token, 120)
+    admin.cookies.set(SESSION_COOKIE, token)
+    account = {"username": "observer", "password": secrets.token_hex()}
+    assert admin.post("/api/users", json=account).is_success
+    assert viewer.post("/api/login", json=account).is_success
+    ready = threading.Event()
+    subscribe = ENGINE.subscribe
+
+    def observe(bridge):
+        subscribe(bridge)
+        ready.set()
+
+    monkeypatch.setattr(ENGINE, "subscribe", observe)
+    with viewer.websocket_connect("ws://localhost/api/ws", headers={"origin": "http://localhost"}) as stream:
+        assert ready.wait(2)
+        ENGINE._broadcast({"type": "overlay"})
+        assert stream.receive_json()["type"] == "overlay"
+        assert admin.delete("/api/users/observer").is_success
+        ENGINE._broadcast({"type": "alert"})
+        assert stream.receive()["code"] == 4401

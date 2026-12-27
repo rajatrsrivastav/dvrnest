@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from cctv.recording import RecordingSettings
 
+RowID = Annotated[int, Field(gt=0, le=2**63 - 1)]
 Clock = Annotated[str, Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")]
 Unit = Annotated[float, Field(ge=0, le=1)]
 Seconds = Annotated[float, Field(ge=0, le=86400)]
@@ -55,8 +56,8 @@ class LoginBody(Form):
 
 
 class RuleBody(Form):
-    id: int | None = None
-    camera_id: int
+    id: RowID | None = None
+    camera_id: RowID
     name: Label
     object_types: list[Label] = Field(max_length=100)
     start_hour: Clock | None = None

@@ -444,11 +444,11 @@ def search_sightings(
     if object_type:
         clauses.append("s.object_type = ?")
         args.append(object_type)
-    if start:
+    if start is not None:
         clauses.append("s.started_at >= ?")
         args.append(start)
-    if end:
-        clauses.append("s.started_at <= ?")
+    if end is not None:
+        clauses.append("s.started_at < ?")
         args.append(end)
     if query:
         clauses.append("(s.object_type LIKE ? OR c.name LIKE ? OR CAST(s.track_id AS TEXT) LIKE ?)")

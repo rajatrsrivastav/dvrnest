@@ -18,7 +18,7 @@ from pydantic import Field, model_validator
 from starlette.background import BackgroundTask
 
 from cctv import db, dvr
-from cctv.forms import Form
+from cctv.forms import Form, RowID
 from cctv.go2rtc import Go2rtc
 from cctv.secrets import load_dvr_password
 
@@ -33,7 +33,7 @@ _MESSAGES = {
 
 
 class ArchiveRequest(Form):
-    camera_id: int = Field(gt=0, le=2**63 - 1)
+    camera_id: RowID
     start: int = Field(ge=0)
     end: int
     timezone: str = Field(default="UTC", max_length=80)
