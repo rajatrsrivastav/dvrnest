@@ -157,11 +157,12 @@ def public_settings() -> dict:
     visible = SettingsBody.model_fields.keys() - set(_SECRET_FIELDS)
     settings = {k: v for k, v in ENGINE.settings().items() if k in visible}
     secrets = load_notification_secrets()
+    backend = password_backend()
     settings.update(
         telegram_configured=bool(secrets.get("telegram_token")),
         webhook_configured=bool(secrets.get("webhook_url")),
-        dvr_password_set=bool(load_dvr_password()),
-        password_backend=password_backend(),
+        dvr_password_set=backend != "none",
+        password_backend=backend,
         dvr_host=db.get_meta("dvr_host", ""),
         dvr_rtsp_port=int(db.get_meta("dvr_rtsp_port", "554")),
         setup_complete=db.is_setup_complete(),

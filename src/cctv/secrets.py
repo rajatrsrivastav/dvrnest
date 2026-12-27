@@ -16,6 +16,9 @@ from cctv.paths import data_dir
 _LOCK = RLock()
 _SERVICE = b"local-cctv"
 _ACCOUNT = b"dvr-password"
+# Settings must stay available even when a Keychain prompt was declined.
+# Remember only whether the last explicit read or write succeeded.
+_keychain_available = False
 
 
 def _atomic(path: Path, content: bytes) -> None:
@@ -74,9 +77,11 @@ def _keychain(value: str | None = None, *, delete: bool = False) -> str | None:
 
 
 def store_dvr_password(password: str) -> str:
+    global _keychain_available
     with _LOCK:
         path = data_dir() / "dvr.password"
         if _macos() and _keychain(password):
+            _keychain_available = True
             path.unlink(missing_ok=True)
             return "keychain"
         _atomic(path, _cipher().encrypt(password.encode()))
@@ -84,6 +89,7 @@ def store_dvr_password(password: str) -> str:
 
 
 def load_dvr_password() -> str | None:
+    global _keychain_available
     with _LOCK:
         path = data_dir() / "dvr.password"
         if path.exists():
@@ -92,11 +98,15 @@ def load_dvr_password() -> str | None:
             except (InvalidToken, ValueError):
                 # Keep Settings usable so the operator can supply the device login again.
                 return None
-        return _keychain() if _macos() else None
+        password = _keychain() if _macos() else None
+        _keychain_available = bool(password)
+        return password
 
 
 def clear_dvr_password() -> None:
+    global _keychain_available
     with _LOCK:
+        _keychain_available = False
         if _macos():
             _keychain(delete=True)
         (data_dir() / "dvr.password").unlink(missing_ok=True)
@@ -104,8 +114,8 @@ def clear_dvr_password() -> None:
 
 def password_backend() -> str:
     if (data_dir() / "dvr.password").exists():
-        return "encrypted-file"
-    return "keychain" if _macos() and load_dvr_password() else "none"
+        return "encrypted-file" if load_dvr_password() else "none"
+    return "keychain" if _macos() and _keychain_available else "none"
 
 
 def load_notification_secrets() -> dict[str, str]:

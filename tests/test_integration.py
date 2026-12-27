@@ -93,3 +93,20 @@ def test_filter_settings_and_explicit_recorder_address(local):
     for invalid in ({"0": ["car"]}, {"1": ["typo"]}, {"__proto__": ["cat"]}):
         assert local.post(path, json={"excluded_types": invalid}).status_code == 422
     assert local.post(path, json={"excluded_types": {}}).json()["excluded_types"] == {}
+
+
+def test_settings_do_not_reopen_keychain_after_denial(local, data_dir, monkeypatch):
+    from cctv import secrets as vault
+
+    (data_dir / "dvr.password").unlink()
+    monkeypatch.setattr(vault, "_macos", lambda: True)
+    monkeypatch.setattr(vault, "_keychain_available", False)
+    lookup = Mock(side_effect=[None, secrets.token_hex()])
+    monkeypatch.setattr(vault, "_keychain", lookup)
+    assert vault.load_dvr_password() is None
+    assert not local.get("/api/settings").json()["dvr_password_set"]
+    assert local.post("/api/settings", json={"retention_days": 5}).status_code == 200
+    assert lookup.call_count == 1
+    assert vault.load_dvr_password()
+    assert local.get("/api/settings").json()["password_backend"] == "keychain"
+    assert lookup.call_count == 2
