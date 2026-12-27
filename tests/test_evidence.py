@@ -109,3 +109,59 @@ def test_search_download_bundle_and_csv(operator, tmp_path):
     assert operator.get(f"/api/media/snapshot/{key}").status_code == 404
     with zipfile.ZipFile(io.BytesIO(operator.get(f"/api/incident/{key}").content)) as z:
         assert "snapshot.jpg" not in z.namelist()
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="requires FFmpeg")
+def test_event_buffer_to_viewer_export_over_private_https(operator, tmp_path, monkeypatch):
+    """Use the real segmenter, alert promotion, session guard and range encoder."""
+    from fastapi.testclient import TestClient
+
+    from cctv.app import app
+    from cctv.engine import Engine
+
+    cfg = {"modes": {"1": "event"}, "pre_seconds": 10, "post_seconds": 5}
+    assert operator.post("/api/settings", json={"recording": cfg}).is_success
+    account = {"username": "reviewer", "password": secrets.token_hex()}
+    assert operator.post("/api/users", json=account).is_success
+
+    movie = tmp_path / "source.mp4"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x96:rate=10:duration=4",
+        "-threads", "1", "-c:v", "libx264", "-g", "10", "-bf", "2", str(movie),
+    ], check=True, timeout=15)
+    # Pace the file like a live source. The index detects wall-clock discontinuities.
+    monkeypatch.setattr(recording, "INPUT_ARGS", ["-re", "-i", str(movie)])
+    monkeypatch.setitem(recording._SEGMENT_SECONDS, "event", 1)
+    writer = recording._Writer(1, "event", "rtsp://127.0.0.1:8554/test")
+    writer._record()
+    with db.db() as conn:
+        hidden = conn.execute("SELECT id,start FROM recordings ORDER BY start").fetchall()
+    assert len(hidden) == 4
+    start = hidden[0]["start"]
+    host = "dashboard.example.ts.net"
+    monkeypatch.setenv("CCTV_TAILSCALE_HOST", host)
+    viewer = TestClient(app, base_url=f"https://{host}", headers={"Origin": f"https://{host}"},
+                        client=("127.0.0.1", 1234))
+    login = viewer.post("/api/login", json=account)
+    assert login.is_success and "secure" in login.headers["set-cookie"].lower()
+    query = dict(camera_id=1, start=start - 1, end=start + 60)
+    url = f"/api/media/recording/{hidden[0]['id']}"
+    assert viewer.get(url).status_code == 404
+    assert not viewer.get("/api/playback", params=query).json()["segments"]
+    assert viewer.get("/api/export", params=query).status_code == 404
+
+    Engine()._raise_alert(1, "zone", "Test area", "Simulated entry", timestamp=start + 1)
+    day = viewer.get("/api/playback", params=query).json()
+    assert [r["id"] for r in day["segments"]] == [r["id"] for r in hidden]
+    assert day["alerts"][0]["title"] == "Test area"
+    assert viewer.get(url, headers={"Range": "bytes=0-63"}).status_code == 206
+    interval = dict(camera_id=1, start=start + .5, end=start + 2.5)
+    response = viewer.get("/api/export", params=interval)
+    assert response.is_success and response.headers["cache-control"] == "no-store"
+    frames = subprocess.check_output([
+        "ffmpeg", "-v", "error", "-xerror", "-i", "pipe:0", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1",
+    ], input=response.content, timeout=10)
+    assert len(frames) == 20 * 96 * 96
+    assert operator.delete("/api/users/reviewer").is_success
+    assert viewer.get(url).status_code == 401
+    assert viewer.get("/api/export", params=interval).status_code == 401
