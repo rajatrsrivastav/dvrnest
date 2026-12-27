@@ -191,11 +191,12 @@ def test_notification_payloads_and_generic_errors(data_dir, monkeypatch, caplog)
     image.write_bytes(b"jpeg")
     sent = []
 
-    def post(url, **kwargs):
+    def post(method, url, **kwargs):
+        assert method == "POST"
         sent.append((url, kwargs))
         raise ValueError(url)
 
-    monkeypatch.setattr("cctv.notify.httpx.post", post)
+    monkeypatch.setattr("cctv.notify.httpx.stream", post)
     settings = dict(webhook_enabled=True, webhook_url="https://example.invalid/secret",
                     telegram_enabled=True, telegram_token="secret", telegram_chat_id="10")
     send_external(settings, "Alert", "Door", str(image))

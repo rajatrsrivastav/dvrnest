@@ -27,6 +27,7 @@ from cctv.dvr import discover_channels
 from cctv.engine import ENGINE
 from cctv.forms import AccountBody, ArmBody, DVRBody, LineBody, LoginBody, SettingsBody, SetupBody, ZoneBody
 from cctv.go2rtc import Go2rtc
+from cctv.notify import destination_update
 from cctv.paths import data_dir, go2rtc_config_path
 from cctv.retention import start_retention_loop
 from cctv.secrets import (
@@ -333,6 +334,9 @@ def _save(body: ArmBody) -> None:
         if set(updated.get("modes", {})) - valid_ids:
             raise HTTPException(400, "Unknown recording camera.")
         changes["recording"] = recording.RecordingSettings.model_validate(updated).model_dump()
+    changed = {k.split("_")[0] for k in ("telegram_enabled", "webhook_enabled", "telegram_chat_id")
+               if k in changes and changes[k] != current.get(k)}
+    changed.update(k.split("_")[0] for k in secrets)
     current.update(changes)
     if current.get("arm_mode") == "schedule" and not current.get("arm_schedule"):
         raise HTTPException(400, "Add an active time window first.")
@@ -341,9 +345,10 @@ def _save(body: ArmBody) -> None:
         raise HTTPException(400, "Enter the webhook URL.")
     if current.get("telegram_enabled") and not (configured.get("telegram_token") and current.get("telegram_chat_id")):
         raise HTTPException(400, "Enter the Telegram token and chat ID.")
-    if secrets:
-        save_notification_secrets(secrets)
-    db.set_json("settings", current)
+    with destination_update(changed):
+        if secrets:
+            save_notification_secrets(secrets)
+        db.set_json("settings", current)
     if "recording" in changes:
         RECORDER.configure()
     if ENGINE.running and changes.get("performance", ENGINE.profile) != ENGINE.profile:

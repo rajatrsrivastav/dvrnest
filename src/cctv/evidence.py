@@ -97,6 +97,15 @@ def alert_rows(camera_id=None, object_type=None, kind=None, start=None, end=None
                 WHERE {' AND '.join(where)} ORDER BY a.created_at DESC, a.id DESC LIMIT ?""",
             (*args, limit),
         )]
+        if rows and limit <= 500:
+            targets = {r["id"]: r for r in rows}
+            for r in rows:
+                r["deliveries"] = []
+            keys = ",".join("?" for _ in rows)
+            for delivery in conn.execute(
+                f"SELECT * FROM deliveries WHERE alert_id IN ({keys}) ORDER BY destination", tuple(targets)
+            ):
+                targets[delivery["alert_id"]]["deliveries"].append(dict(delivery))
     return rows
 
 

@@ -95,6 +95,13 @@ CREATE TABLE IF NOT EXISTS alerts (
     clip_path TEXT,
     acknowledged INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS deliveries (
+    alert_id INTEGER NOT NULL REFERENCES alerts(id) ON DELETE CASCADE,
+    destination TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempts INTEGER NOT NULL,
+    PRIMARY KEY(alert_id,destination)
+);
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     camera_id INTEGER,
@@ -146,6 +153,7 @@ def init_db() -> None:
                 conn.execute(f"ALTER TABLE lines ADD COLUMN {name} {spec}")
         # Old versions stored bearer tokens in clear text. Require a fresh login.
         conn.execute("DELETE FROM sessions WHERE length(token) != 64")
+        conn.execute("UPDATE deliveries SET status='interrupted' WHERE status IN ('queued','retrying','sending')")
         conn.execute("UPDATE cameras SET online=0, occupancy=0")
         conn.execute("""UPDATE sightings SET ended_at=MAX(started_at, COALESCE(
             (SELECT last_seen FROM cameras WHERE id=camera_id), started_at))
@@ -608,3 +616,12 @@ def purge_older_than(cutoff: float) -> dict[str, list[str]]:
         conn.execute("DELETE FROM events WHERE created_at < ?", (cutoff,))
         conn.execute("DELETE FROM sessions WHERE expires_at < ?", (time.time(),))
     return removed
+
+
+def record_delivery(alert_id: int, destination: str, status: str, attempts: int) -> None:
+    with db() as conn:
+        conn.execute("""
+            INSERT INTO deliveries(alert_id,destination,status,attempts)
+            SELECT id,?,?,? FROM alerts WHERE id=?
+            ON CONFLICT(alert_id,destination) DO UPDATE SET status=excluded.status, attempts=excluded.attempts
+        """, (destination, status, attempts, alert_id))

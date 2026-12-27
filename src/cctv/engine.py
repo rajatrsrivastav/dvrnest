@@ -101,7 +101,7 @@ class Engine:
             self.running = True
             try:
                 self._clips = ClipWriter(self._save_clip, fps)
-                self._notifier = Notifier(self.settings)
+                self._notifier = Notifier(self.settings, self._broadcast)
                 for cam in db.list_cameras():
                     cid = cam["id"]
                     db.update_camera(cid, online=0, occupancy=0)
@@ -332,7 +332,7 @@ class Engine:
             "snapshot": f"/api/media/snapshot/{alert_id}" if snapshot else None,
         })
         if self._notifier:
-            self._notifier.submit(title, detail, snapshot)
+            self._notifier.submit(alert_id, title, detail, snapshot)
 
     def _save_clip(self, alert_id: int, path: str) -> None:
         db.update_alert_media(alert_id, None, path)
