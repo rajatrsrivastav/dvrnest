@@ -3,6 +3,25 @@ export const types = ["person", "car", "motorcycle", "bus", "truck", "bicycle",
   "dog", "cat", "bird", "horse", "sheep", "cow"];
 export const dateTime = ts => new Date(ts * 1000).toLocaleString();
 
+// Give streams time to start. A lost network alone never implies a bad login.
+export function cameraNotice() {
+  let offlineSince;
+  return (status, now = performance.now()) => {
+    const enabled = status.cameras.filter(c => c.enabled);
+    const offline = enabled.length && enabled.every(c => !c.online);
+    if (!offline || status.auth_failed || status.stream_error) offlineSince = undefined;
+    if (status.auth_failed) return "DVR login rejected. Automatic retries are paused. " +
+      (status.role === "admin" ? "Check the device login in Settings." : "Contact your administrator.");
+    if (status.stream_error) return status.role === "admin" ? status.stream_error
+      : "Video paused. Contact your administrator.";
+    if (!offline) return "";
+    offlineSince ??= now;
+    return now - offlineSince >= 10000
+      ? "All cameras are offline. Check that the dashboard computer is on the same network as the DVR and that the DVR is powered on."
+      : "";
+  };
+}
+
 // Escaping happens at the interpolation boundary (including quoted attribute
 // values). Only a template from this module can carry nested markup.
 class Markup {

@@ -1,5 +1,7 @@
 import { $, html, render, api, post, onSubmit, toast, types } from "./ui.js";
 
+import { accounts, recording } from "./admin.js";
+
 export function dvrFields(s, setup = false, requirePassword = setup) {
   return html`
     <div class="pair address">
@@ -34,6 +36,7 @@ export function connectDvr(form, initial, connected) {
       result = await post(initial ? "dvr" : "setup", fields);
     } catch (error) {
       if (error.status === 401) {
+        form.querySelector("[data-retry]")?.remove();
         form.elements.dvr_password.required = true;
         form.elements.dvr_password.placeholder = "Re-enter device password";
       }
@@ -67,15 +70,22 @@ function readWindow(row) {
   return { start, end, days };
 }
 
-export async function settings(page, connected, refresh, authFailed) {
+export async function settings(page, connected, refresh, status) {
   const [s, cameras] = await Promise.all([api("settings"), api("cameras")]);
   if (!page.isConnected) return;
   render(page, html`
     <div class="heading"><h1>Settings</h1></div>
-    <div class="columns">
+    <div class="row panes">
+      <button aria-pressed="true" data-pane="monitoring">Monitoring</button>
+      <button aria-pressed="false" data-pane="recording">Recording</button>
+      <button aria-pressed="false" data-pane="accounts">Accounts</button>
+    </div>
+    <div id="recording" hidden></div>
+    <div id="accounts" hidden></div>
+    <div class="columns" id="monitoring">
       <form method="post" class="stack" id="settings">
         <section class="panel stack">
-          <h2>Detection and storage</h2>
+          <h2>Detection and alert evidence</h2>
           <label>Performance
             <select id="performance">
               <option value="balanced">Balanced · Lower resource use</option>
@@ -84,9 +94,9 @@ export async function settings(page, connected, refresh, authFailed) {
           </label>
           <div class="pair">
             <label>Keep for (days)<input id="days" type="number" min="1" max="365" required value="${s.retention_days}"></label>
-            <label>Media limit (GB)<input id="gb" type="number" min="0.1" step="0.1" max="1000" required value="${s.retention_gb}"></label>
+            <label>Media limit (GiB)<input id="gb" type="number" min="0.1" step="0.1" max="1000" required value="${s.retention_gb}"></label>
           </div>
-          <p>The oldest media is removed first when either limit is reached.</p>
+          <p>These limits apply to snapshots and short clips. Manage full recordings under Recording.</p>
         </section>
         <section class="panel stack">
           <h2>Detection filters</h2>
@@ -133,12 +143,28 @@ export async function settings(page, connected, refresh, authFailed) {
       <form method="post" class="panel stack" id="dvr" autocomplete="off">
         <h2>DVR connection</h2>
         <p>A rescan pauses video. To update just the password, leave the username blank. Enter both credentials for a new address, port or username.</p>
-        ${dvrFields(s, false, authFailed || !s.dvr_password_set)}
-        <p>Password storage · ${s.password_backend}</p>
+        <p>Changing the DVR address or port turns local recording off. Review the Recording tab after connecting.</p>
+        ${!status.auth_failed ? html`<p data-retry>To retry the saved login, leave both login fields blank and choose Save DVR and rescan.</p>` : ""}
+        ${dvrFields(s, false, status.auth_failed)}
+        <p>Password storage · ${s.password_backend === "none" ? "Unavailable" : s.password_backend}</p>
         <output role="status"></output>
         <button type="submit">Save DVR and rescan</button>
       </form>
     </div>`);
+  const tabs = page.querySelectorAll("[data-pane]");
+  for (const tab of tabs) tab.onclick = () => {
+    for (const link of tabs) {
+      link.setAttribute("aria-pressed", link === tab ? "true" : "false");
+      $(link.dataset.pane).hidden = link !== tab;
+    }
+    if (tab.dataset.pane === "recording" && !$("recording").childElementCount) {
+      recording($("recording"), s, status, refresh);
+    }
+    if (tab.dataset.pane === "accounts") {
+      const pane = $("accounts");
+      accounts(pane, status.username).catch(err => { pane.textContent = err.message; });
+    }
+  };
   $("performance").value = s.performance;
   $("mode").value = s.arm_mode;
   for (const window of s.arm_schedule || []) addWindow(window);

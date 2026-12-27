@@ -10,6 +10,7 @@ function tile(cam) {
 }
 
 export function live(page, status, selected, choose, expired) {
+  const admin = status.role === "admin";
   const cameras = status.cameras.filter(c => c.enabled !== 0 && c.enabled !== false);
   const current = cameras.find(c => c.id === selected);
   const shown = current ? [current] : cameras;
@@ -22,7 +23,7 @@ export function live(page, status, selected, choose, expired) {
       <aside class="panel">
         <h2>Zones and lines</h2>
         <div id="rules">
-          <div class="row"><button id="zone">Draw zone</button><button id="line">Draw line</button></div>
+          ${admin ? html`<div class="row"><button id="zone">Draw zone</button><button id="line">Draw line</button></div>` : ""}
           <div id="shapes" class="stack">Loading rules…</div>
         </div>
         <div id="editor"></div>
@@ -32,7 +33,7 @@ export function live(page, status, selected, choose, expired) {
     <div class="grid${cameras.length >= 7 ? " compact" : ""}">${cameras.map(cam => html`
       <button class="tile" id="cam-${cam.id}">${tile(cam)}</button>`)}
     </div>
-    ${!cameras.length ? "No cameras connected. Rescan in Settings." : ""}`);
+    ${!cameras.length ? "No cameras connected." : ""}`);
 
   const channels = new Map();
   let hd = !!current;
@@ -123,7 +124,7 @@ export function live(page, status, selected, choose, expired) {
         pause();
         connectVisible();
       };
-      initEditor(cam, canvas, rules, draw);
+      initEditor(cam, canvas, rules, draw, admin);
     }
   }
   function update(next) {
@@ -239,7 +240,7 @@ function drawOverlay(video, canvas, tracks, rules) {
   ctx.restore();
 }
 
-function initEditor(cam, canvas, rules, draw) {
+function initEditor(cam, canvas, rules, draw, admin) {
   const list = $("shapes"), editor = $("editor"), menu = $("rules");
   let dragged = null;
   const video = canvas.previousElementSibling;
@@ -283,7 +284,9 @@ function initEditor(cam, canvas, rules, draw) {
         render(row, html`<strong>${item.name}</strong>${item.enabled ? "" : " · Off"}
           <p>${zone ? "Zone" : "Line · " + item.forward_count + " forward / " + item.reverse_count + " reverse"}
           · ${item.object_types.join(", ")}</p>
-          <div class="row"><button>Edit</button><button class="danger">Delete</button></div>`);
+          ${admin ? html`<div class="row"><button>Edit</button><button class="danger">Delete</button></div>` : ""}`);
+        list.append(row);
+        if (!admin) continue;
         row.querySelector("button").onclick = () => edit(zone, item);
         row.querySelector(".danger").onclick = async () => {
           if (!confirm("Delete “" + item.name + "”?")) return;
@@ -292,9 +295,8 @@ function initEditor(cam, canvas, rules, draw) {
             await refresh();
           } catch (err) { toast(err.message); }
         };
-        list.append(row);
       }
-      if (!list.childElementCount) list.textContent = "Draw a zone to detect entry, or a line to count crossings.";
+      if (!list.childElementCount) list.textContent = admin ? "Draw a zone to detect entry, or a line to count crossings." : "No rules configured.";
       draw();
     } catch (err) { list.textContent = err.message; }
   }
@@ -369,7 +371,7 @@ function initEditor(cam, canvas, rules, draw) {
     });
     draw();
   }
-  $("zone").onclick = () => edit(true);
-  $("line").onclick = () => edit(false);
+  if (admin) $("zone").onclick = () => edit(true);
+  if (admin) $("line").onclick = () => edit(false);
   refresh();
 }
