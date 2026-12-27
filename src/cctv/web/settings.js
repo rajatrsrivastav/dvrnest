@@ -1,0 +1,186 @@
+import { $, html, render, api, post, onSubmit, toast, types } from "./ui.js";
+
+export function dvrFields(s, setup = false, requirePassword = setup) {
+  return html`
+    <div class="pair address">
+      <label>DVR IPv4 address<input name="dvr_host" value="${s.dvr_host}" placeholder="Enter local IPv4 address" required autocomplete="off"></label>
+      <label>RTSP port<input name="dvr_rtsp_port" type="number" min="1" max="65535" value="${s.dvr_rtsp_port ?? 554}" required></label>
+    </div>
+    <label>DVR username<input name="dvr_username" ${setup ? "required" : ""} maxlength="100"
+      placeholder="${setup ? "Enter device username" : "Leave blank to use saved username"}"
+      autocapitalize="none" spellcheck="false" autocomplete="off"></label>
+    <label>DVR password<input type="password" name="dvr_password" maxlength="512" autocomplete="off"
+      placeholder="${requirePassword ? "Enter device password" : "Leave blank to use saved password"}" ${requirePassword ? "required" : ""}></label>
+  `;
+}
+
+export function connectDvr(form, initial, connected) {
+  onSubmit(form, async (form, data) => {
+    const fields = Object.fromEntries(data);
+    fields.dvr_host = fields.dvr_host.trim();
+    fields.dvr_rtsp_port = Number(fields.dvr_rtsp_port);
+    if (initial) {
+      const moved = fields.dvr_host !== initial.dvr_host || fields.dvr_rtsp_port !== initial.dvr_rtsp_port;
+      if (moved && (!fields.dvr_username || !fields.dvr_password)) {
+        throw new Error("Enter both device credentials when changing the address or port.");
+      }
+      if (fields.dvr_username && !fields.dvr_password) {
+        throw new Error("Enter the device password for this username.");
+      }
+    }
+    form.elements.dvr_password.value = "";
+    let result;
+    try {
+      result = await post(initial ? "dvr" : "setup", fields);
+    } catch (error) {
+      if (error.status === 401) {
+        form.elements.dvr_password.required = true;
+        form.elements.dvr_password.placeholder = "Re-enter device password";
+      }
+      throw error;
+    }
+    if (form.isConnected) await connected(result);
+  }, "Checking the DVR and looking for cameras…");
+}
+
+function addWindow(window = { start: "22:00", end: "06:00" }) {
+  const row = document.createElement("fieldset");
+  row.className = "window";
+  render(row, html`<div class="checks">
+    ${["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((day, i) =>
+      html`<label><input type="checkbox" value="${i}" ${!window.days?.length || window.days.includes(i) ? "checked" : ""}>${day}</label>`)}
+    </div>
+    <div class="pair">
+      <label>Start<input type="time" value="${window.start}" required></label>
+      <label>End<input type="time" value="${window.end}" required></label>
+    </div>
+    <button type="button" class="danger">Remove window</button>`);
+  row.querySelector("button").onclick = () => row.remove();
+  $("windows").append(row);
+}
+
+function readWindow(row) {
+  const days = [...row.querySelectorAll("input:checked")].map(box => Number(box.value));
+  const [start, end] = [...row.querySelectorAll('[type="time"]')].map(input => input.value);
+  if (!days.length) throw new Error("Choose at least one day for each window.");
+  if (start === end) throw new Error("Use different start and end times.");
+  return { start, end, days };
+}
+
+export async function settings(page, connected, refresh, authFailed) {
+  const [s, cameras] = await Promise.all([api("settings"), api("cameras")]);
+  if (!page.isConnected) return;
+  render(page, html`
+    <div class="heading"><h1>Settings</h1></div>
+    <div class="columns">
+      <form method="post" class="stack" id="settings">
+        <section class="panel stack">
+          <h2>Detection and storage</h2>
+          <label>Performance
+            <select id="performance">
+              <option value="balanced">Balanced · Lower resource use</option>
+              <option value="maximum">Maximum · More processing</option>
+            </select>
+          </label>
+          <div class="pair">
+            <label>Keep for (days)<input id="days" type="number" min="1" max="365" required value="${s.retention_days}"></label>
+            <label>Media limit (GB)<input id="gb" type="number" min="0.1" step="0.1" max="1000" required value="${s.retention_gb}"></label>
+          </div>
+          <p>The oldest media is removed first when either limit is reached.</p>
+        </section>
+        <section class="panel stack">
+          <h2>Detection filters</h2>
+          <p>Check objects to ignore on each camera. This stops new overlays, sightings, counts and rule alerts for those objects. Existing history stays available.</p>
+          ${cameras.filter(cam => cam.enabled).map(cam => html`
+            <details data-camera="${cam.id}">
+              <summary>${cam.name} · <span>${s.excluded_types?.[cam.id]?.length || 0}</span> ignored</summary>
+              <div class="checks">
+                ${types.map(type => html`<label><input type="checkbox" value="${type}"
+                  ${s.excluded_types?.[cam.id]?.includes(type) ? "checked" : ""}>${type}</label>`)}
+              </div>
+            </details>`)}
+        </section>
+        <section class="panel stack">
+          <h2>Alert schedule</h2>
+          <label>Arm mode
+            <select id="mode">
+              <option value="armed">Always armed</option>
+              <option value="disarmed">Disarmed</option>
+              <option value="schedule">Follow schedule</option>
+            </select>
+          </label>
+          <details id="schedule">
+            <summary>Schedule windows</summary>
+            <p>Choose the days each window starts. Times use the dashboard computer’s clock.</p>
+            <div class="stack" id="windows"></div>
+            <button id="add" type="button">Add window</button>
+          </details>
+        </section>
+        <section class="panel stack">
+          <h2>Notifications</h2>
+          <p>Enabling a destination sends alert details and available snapshots outside this dashboard. Leave saved secrets blank to keep them.</p>
+          <label><input id="webhook-on" type="checkbox" ${s.webhook_enabled ? "checked" : ""}>Enable webhook</label>
+          <label>HTTPS webhook URL<input id="webhook" type="password" autocomplete="off" placeholder="${s.webhook_configured ? "Saved" : "https://…"}"></label>
+          <label><input id="telegram-on" type="checkbox" ${s.telegram_enabled ? "checked" : ""}>Enable Telegram</label>
+          <div class="pair">
+            <label>Bot token<input id="token" type="password" autocomplete="off" placeholder="${s.telegram_configured ? "Saved" : ""}"></label>
+            <label>Chat ID<input id="chat" autocomplete="off" value="${s.telegram_chat_id}"></label>
+          </div>
+        </section>
+        <output role="status"></output>
+        <button class="primary" type="submit">Save settings</button>
+      </form>
+      <form method="post" class="panel stack" id="dvr" autocomplete="off">
+        <h2>DVR connection</h2>
+        <p>A rescan pauses video. To update just the password, leave the username blank. Enter both credentials for a new address, port or username.</p>
+        ${dvrFields(s, false, authFailed || !s.dvr_password_set)}
+        <p>Password storage · ${s.password_backend}</p>
+        <output role="status"></output>
+        <button type="submit">Save DVR and rescan</button>
+      </form>
+    </div>`);
+  $("performance").value = s.performance;
+  $("mode").value = s.arm_mode;
+  for (const window of s.arm_schedule || []) addWindow(window);
+  $("add").onclick = () => addWindow();
+  $("mode").onchange = () => {
+    if ($("mode").value !== "schedule") return;
+    $("schedule").open = true;
+    if (!$("windows").childElementCount) addWindow();
+  };
+  $("mode").onchange();
+  const filters = page.querySelectorAll("details[data-camera]");
+  for (const row of filters) {
+    row.onchange = () => { row.querySelector("span").textContent = row.querySelectorAll("input:checked").length; };
+  }
+  connectDvr($("dvr"), s, connected);
+  onSubmit($("settings"), async form => {
+    const excluded_types = { ...s.excluded_types };
+    for (const row of filters) {
+      const selected = [...row.querySelectorAll("input:checked")].map(box => box.value);
+      if (selected.length) excluded_types[row.dataset.camera] = selected;
+      else delete excluded_types[row.dataset.camera];
+    }
+    const payload = {
+      excluded_types,
+      performance: $("performance").value,
+      retention_days: Number($("days").value),
+      retention_gb: Number($("gb").value),
+      arm_mode: $("mode").value,
+      arm_schedule: [...$("windows").children].map(readWindow),
+      webhook_enabled: $("webhook-on").checked,
+      telegram_chat_id: $("chat").value.trim(),
+      telegram_enabled: $("telegram-on").checked,
+    };
+    if (payload.arm_mode === "schedule" && !payload.arm_schedule.length) throw new Error("Add a schedule window first.");
+    if ($("webhook").value.trim()) payload.webhook_url = $("webhook").value.trim();
+    if ($("token").value.trim()) payload.telegram_token = $("token").value.trim();
+    const saved = await post("settings", payload);
+    if (!form.isConnected) return;
+    $("webhook").value = $("token").value = "";
+    $("webhook").placeholder = saved.webhook_configured ? "Saved" : "https://…";
+    $("token").placeholder = saved.telegram_configured ? "Saved" : "";
+    toast("Settings saved");
+    await refresh();
+  }, "Saving…");
+}

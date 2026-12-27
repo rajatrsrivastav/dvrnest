@@ -1,0 +1,577 @@
+"""Authenticated dashboard and shared camera runtime."""
+from __future__ import annotations
+
+import asyncio
+import fcntl
+import json
+import logging
+import threading
+from contextlib import asynccontextmanager, contextmanager
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import httpx
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from websockets.asyncio.client import connect
+from websockets.exceptions import WebSocketException
+
+from cctv import db, guard
+from cctv.auth import (
+    SESSION_COOKIE, SESSION_TTL_SECONDS, LoginGuard, hash_password, new_session_token, verify_password
+)
+from cctv.dvr import discover_channels
+from cctv.engine import ENGINE
+from cctv.forms import ArmBody, DVRBody, LineBody, LoginBody, SettingsBody, SetupBody, ZoneBody
+from cctv.go2rtc import Go2rtc
+from cctv.paths import clips_dir, snapshots_dir, data_dir, go2rtc_config_path
+from cctv.retention import start_retention_loop
+from cctv.secrets import (
+    load_dvr_password, password_backend, store_dvr_password,
+    load_notification_secrets, save_notification_secrets,
+)
+
+log = logging.getLogger("cctv.app")
+WEB_DIR = Path(__file__).resolve().parent / "web"
+GO2RTC = Go2rtc()
+ENGINE.relay = GO2RTC
+GUARD = LoginGuard()
+_RUNTIME = threading.Lock()
+_LOGIN = threading.Lock()
+_SECRET_FIELDS = ("telegram_token", "webhook_url")
+_stream_error = None
+
+
+def _auth_failed() -> None:
+    db.set_meta("dvr_auth_failed", "1")
+
+
+GO2RTC.on_auth_failure = _auth_failed
+
+
+def _blocked() -> bool:
+    return db.get_meta("dvr_auth_failed") == "1"
+
+
+def _migrate() -> None:
+    settings = db.get_json("settings", {})
+    secrets = {k: settings.pop(k) for k in _SECRET_FIELDS if k in settings}
+    for key in tuple(settings.keys() - SettingsBody.model_fields.keys()):
+        settings.pop(key, None)
+    if secrets:
+        save_notification_secrets({k: v for k, v in secrets.items() if v})
+    db.set_json("settings", settings)
+    with db.db() as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    # Only retire the generated plaintext config from the old app.
+    legacy = go2rtc_config_path()
+    if legacy.is_file() and not legacy.is_symlink() and b"/cam/realmonitor?" in legacy.read_bytes():
+        legacy.unlink()
+
+
+def _start_runtime() -> None:
+    global _stream_error
+    _stream_error = None
+    if _blocked() or not db.is_setup_complete():
+        return
+    try:
+        password = load_dvr_password()
+        if not password:
+            _stream_error = "DVR password unavailable. Update it in Settings."
+            return
+        GO2RTC.write_config(db.get_meta("dvr_host"), db.get_meta("dvr_username"), password,
+                            db.list_cameras(), port=int(db.get_meta("dvr_rtsp_port", "554")))
+        GO2RTC.start()
+        ENGINE.reload()
+    except Exception:
+        ENGINE.stop()
+        GO2RTC.stop()
+        _stream_error = "Could not start video. Check setup and rescan in Settings."
+        log.error("Camera runtime could not start")
+
+
+def _monitor(stop: threading.Event) -> None:
+    while not stop.wait(5):
+        with _RUNTIME:
+            if stop.is_set():
+                return
+            if _blocked():
+                if ENGINE.running or GO2RTC.proc:
+                    ENGINE.stop()
+                    GO2RTC.stop()
+            elif GO2RTC.proc and GO2RTC.proc.poll() is not None:
+                ENGINE.stop()
+                GO2RTC.stop()
+                _start_runtime()
+
+
+@asynccontextmanager
+async def lifespan(app):
+    with (data_dir() / "runtime.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("Another dashboard is using this data directory") from None
+        db.init_db()
+        _migrate()
+        stop = threading.Event()
+        cleanup = start_retention_loop(stop)
+        _start_runtime()
+        monitor = threading.Thread(target=_monitor, args=(stop,), name="relay-watch", daemon=True)
+        monitor.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            monitor.join()
+            cleanup.join()
+            ENGINE.stop()
+            GO2RTC.stop()
+
+
+app = FastAPI(title="DVRNest", openapi_url=None, lifespan=lifespan)
+app.middleware("http")(guard.protect)
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_input(request, exc):
+    # FastAPI's default validation errors can echo passwords, malformed JSON or tokens.
+    field = next((str(e["loc"][1]) for e in exc.errors() if len(e["loc"]) > 1), "")
+    if field not in {*SetupBody.model_fields, *SettingsBody.model_fields, *ZoneBody.model_fields}:
+        field = "request"
+    return JSONResponse({"detail": f"Check the {field.replace('_', ' ')}."}, status_code=422)
+
+
+def _token(request: Request) -> str | None:
+    return request.cookies.get(SESSION_COOKIE)
+
+
+def require_auth(request: Request) -> None:
+    if not db.session_valid(_token(request)):
+        raise HTTPException(status_code=401, detail="Login required")
+
+
+def public_settings() -> dict:
+    visible = SettingsBody.model_fields.keys() - set(_SECRET_FIELDS)
+    settings = {k: v for k, v in ENGINE.settings().items() if k in visible}
+    secrets = load_notification_secrets()
+    settings.update(
+        telegram_configured=bool(secrets.get("telegram_token")),
+        webhook_configured=bool(secrets.get("webhook_url")),
+        dvr_password_set=bool(load_dvr_password()),
+        password_backend=password_backend(),
+        dvr_host=db.get_meta("dvr_host", ""),
+        dvr_rtsp_port=int(db.get_meta("dvr_rtsp_port", "554")),
+        setup_complete=db.is_setup_complete(),
+    )
+    settings.setdefault("retention_gb", 10)
+    return settings
+
+
+@contextmanager
+def _exclusive():
+    if not _RUNTIME.acquire(blocking=False):
+        raise HTTPException(409, "A camera operation is already in progress.")
+    try:
+        yield
+    finally:
+        _RUNTIME.release()
+
+
+def _configure(body: DVRBody) -> dict:
+    global _stream_error
+    password = body.dvr_password
+    same_recorder = (db.get_meta("dvr_host"), db.get_meta("dvr_rtsp_port", "554")) == (
+        body.dvr_host, str(body.dvr_rtsp_port)
+    )
+    saved_user = db.get_meta("dvr_username") if same_recorder else None
+    username = body.dvr_username or saved_user
+    if not username:
+        raise HTTPException(400, "Enter the DVR device username for this recorder.")
+    if not password:
+        if username != saved_user or _blocked():
+            raise HTTPException(400, "Enter the DVR device password for this login.")
+        password = load_dvr_password()
+    if not password:
+        raise HTTPException(400, "Enter the DVR device password.")
+    # Drain prior readers before discovery. Never race a scan against automatic reconnect.
+    ENGINE.stop()
+    GO2RTC.stop()
+    _stream_error = "Video paused. Rescan in Settings to resume."
+    # A pending rejection may have arrived while the previous relay was draining.
+    if not body.dvr_password and _blocked():
+        raise HTTPException(400, "Re-enter the DVR device password after a failed login.")
+    result = discover_channels(body.dvr_host, username, password, port=body.dvr_rtsp_port)
+    if result["auth_failed"]:
+        _auth_failed()
+        raise HTTPException(401, result["error"] or "DVR login rejected. Scanning stopped.")
+    if not result["ok"] or not result["channels"]:
+        raise HTTPException(502, result["error"] or "No camera returned video.")
+    # Fail closed if interrupted while updating the device identity.
+    db.set_meta("dvr_auth_failed", "1")
+    store_dvr_password(password)
+    db.set_meta("dvr_host", body.dvr_host)
+    db.set_meta("dvr_username", username)
+    db.set_meta("dvr_rtsp_port", str(body.dvr_rtsp_port))
+    db.upsert_cameras(result["channels"])
+    if isinstance(body, SetupBody):
+        db.set_json("settings", SettingsBody().model_dump(exclude=set(_SECRET_FIELDS)))
+        db.set_meta("dashboard_password_hash", hash_password(body.dashboard_password))
+    db.set_meta("dvr_auth_failed", "0")
+    _start_runtime()
+    return {"channels": result["channels"], "warning": result.get("warning")}
+
+
+@app.get("/api/bootstrap")
+def bootstrap(request: Request) -> dict:
+    return {
+        "setup_complete": db.is_setup_complete(),
+        "authenticated": db.session_valid(_token(request)),
+        "default_host": "",
+    }
+
+
+def _session(request: Request, **values) -> JSONResponse:
+    token = new_session_token()
+    db.create_session(token, SESSION_TTL_SECONDS)
+    response = JSONResponse({"ok": True, **values})
+    response.set_cookie(SESSION_COOKIE, token, httponly=True, samesite="strict",
+                        secure=guard.remote(request), max_age=SESSION_TTL_SECONDS)
+    return response
+
+
+@app.post("/api/setup")
+def setup(request: Request, body: SetupBody) -> JSONResponse:
+    with _exclusive():
+        if db.is_setup_complete():
+            raise HTTPException(400, "Setup is already complete")
+        return _session(request, **_configure(body), password_backend=password_backend())
+
+
+@app.post("/api/dvr")
+def rescan(request: Request, body: DVRBody) -> dict:
+    require_auth(request)
+    with _exclusive():
+        return {"ok": True, **_configure(body)}
+
+
+@app.post("/api/login")
+def login(request: Request, body: LoginBody) -> JSONResponse:
+    # Bound scrypt memory and make the failure limit apply to simultaneous submissions.
+    with _LOGIN:
+        locked = GUARD.check()
+        if locked:
+            raise HTTPException(429, locked)
+        stored = db.get_meta("dashboard_password_hash")
+        if not stored or not verify_password(body.password, stored):
+            GUARD.failure()
+            raise HTTPException(401, "Wrong password")
+        GUARD.success()
+    return _session(request)
+
+
+@app.post("/api/logout")
+def logout(request: Request) -> JSONResponse:
+    db.delete_session(_token(request))
+    response = JSONResponse({"ok": True})
+    response.delete_cookie(SESSION_COOKIE)
+    return response
+
+
+@app.get("/api/status")
+def status(request: Request) -> dict:
+    require_auth(request)
+    return {**ENGINE.status(), "auth_failed": _blocked(), "stream_error": _stream_error}
+
+
+@app.get("/api/settings")
+def get_settings(request: Request) -> dict:
+    require_auth(request)
+    return public_settings()
+
+
+def _save(body: ArmBody) -> None:
+    changes = body.model_dump(exclude_unset=True)
+    secrets = {k: changes.pop(k) for k in _SECRET_FIELDS if k in changes}
+    current = db.get_json("settings", {})
+    current.update(changes)
+    if current.get("arm_mode") == "schedule" and not current.get("arm_schedule"):
+        raise HTTPException(400, "Add an active time window first.")
+    configured = {**load_notification_secrets(), **secrets}
+    if current.get("webhook_enabled") and not configured.get("webhook_url"):
+        raise HTTPException(400, "Enter the webhook URL.")
+    if current.get("telegram_enabled") and not (configured.get("telegram_token") and current.get("telegram_chat_id")):
+        raise HTTPException(400, "Enter the Telegram token and chat ID.")
+    if secrets:
+        save_notification_secrets(secrets)
+    db.set_json("settings", current)
+    if ENGINE.running and changes.get("performance", ENGINE.profile) != ENGINE.profile:
+        ENGINE.reload()
+
+
+@app.post("/api/settings")
+def save_settings(request: Request, payload: SettingsBody) -> dict:
+    require_auth(request)
+    with _exclusive():
+        _save(payload)
+    return public_settings()
+
+
+@app.post("/api/arm")
+def set_arm(request: Request, payload: ArmBody) -> dict:
+    require_auth(request)
+    with _exclusive():
+        _save(payload)
+    return {"armed": ENGINE.status()["armed"], "arm_mode": ENGINE.settings()["arm_mode"]}
+
+
+@app.get("/api/cameras")
+def cameras(request: Request) -> list[dict]:
+    require_auth(request)
+    return ENGINE.status()["cameras"]
+
+
+@app.get("/api/cameras/{camera_id}/zones")
+def get_zones(camera_id: int, request: Request) -> list[dict]:
+    require_auth(request)
+    return db.list_zones(camera_id)
+
+
+@app.post("/api/zones")
+def save_zone(body: ZoneBody, request: Request) -> dict:
+    require_auth(request)
+    zone_id = db.save_zone(body.model_dump())
+    return {"id": zone_id}
+
+
+@app.delete("/api/zones/{zone_id}")
+def remove_zone(zone_id: int, request: Request) -> dict:
+    require_auth(request)
+    db.delete_zone(zone_id)
+    return {"ok": True}
+
+
+@app.get("/api/cameras/{camera_id}/lines")
+def get_lines(camera_id: int, request: Request) -> list[dict]:
+    require_auth(request)
+    return db.list_lines(camera_id)
+
+
+@app.post("/api/lines")
+def save_line(body: LineBody, request: Request) -> dict:
+    require_auth(request)
+    line_id = db.save_line(body.model_dump())
+    return {"id": line_id}
+
+
+@app.delete("/api/lines/{line_id}")
+def remove_line(line_id: int, request: Request) -> dict:
+    require_auth(request)
+    db.delete_line(line_id)
+    return {"ok": True}
+
+
+@app.get("/api/sightings")
+def sightings(
+    request: Request,
+    camera_id: int | None = None,
+    object_type: str | None = None,
+    q: str | None = None,
+    start: float | None = None,
+    end: float | None = None,
+) -> list[dict]:
+    require_auth(request)
+    return _public_media(db.search_sightings(camera_id, object_type, q, start, end), sightings=True)
+
+
+@app.get("/api/alerts")
+def alerts(request: Request) -> list[dict]:
+    require_auth(request)
+    return _public_media(db.list_alerts())
+
+
+@app.post("/api/alerts/{alert_id}/ack")
+def ack(alert_id: int, request: Request) -> dict:
+    require_auth(request)
+    db.ack_alert(alert_id)
+    return {"ok": True}
+
+
+@app.get("/api/timeline")
+def timeline(request: Request) -> list[dict]:
+    require_auth(request)
+    start = (datetime.now() - timedelta(days=1)).timestamp()
+    return db.list_events(start=start)
+
+
+@app.get("/api/stats/daily")
+def stats(request: Request) -> dict:
+    require_auth(request)
+    now = datetime.now()
+    start = datetime(now.year, now.month, now.day).timestamp()
+    end = (datetime.fromtimestamp(start) + timedelta(days=1)).timestamp()
+    return db.daily_stats(start, end)
+
+
+def _public_media(rows: list[dict], *, sightings: bool = False) -> list[dict]:
+    for row in rows:
+        if row.get("snapshot_path"):
+            kind = "sighting" if sightings else "snapshot"
+            row["snapshot_path"] = f"/api/media/{kind}/{row['id']}"
+        if row.get("clip_path"):
+            row["clip_path"] = f"/api/media/clip/{row['id']}"
+    return rows
+
+
+@app.get("/api/media/{kind}/{record_id}")
+def media(kind: str, record_id: int, request: Request) -> FileResponse:
+    require_auth(request)
+    queries = {
+        "sighting": "SELECT snapshot_path FROM sightings WHERE id=?",
+        "snapshot": "SELECT snapshot_path FROM alerts WHERE id=?",
+        "clip": "SELECT clip_path FROM alerts WHERE id=?",
+    }
+    if kind not in queries:
+        raise HTTPException(404, "Unknown media type")
+    with db.db() as conn:
+        row = conn.execute(queries[kind], (record_id,)).fetchone()
+    root = clips_dir() if kind == "clip" else snapshots_dir()
+    if row and row[0]:
+        path = Path(row[0])
+        if path.is_file() and not path.is_symlink() and path.resolve().parent == root.resolve():
+            return FileResponse(path, media_type="video/mp4" if kind == "clip" else "image/jpeg")
+    raise HTTPException(404, "Media unavailable or expired")
+
+
+def _stream(channel: int, hd: bool) -> str | None:
+    if _blocked() or not any(c["channel"] == channel and c["enabled"] for c in db.list_cameras()):
+        return None
+    return GO2RTC.stream_name(channel, hd)
+
+
+@app.post("/api/webrtc/{channel}")
+async def webrtc(channel: int, request: Request, hd: bool = False) -> Response:
+    require_auth(request)
+    source = _stream(channel, hd)
+    if not source:
+        raise HTTPException(404, "Stream unavailable")
+    offer = await request.body()
+    if not offer.startswith(b"v=0") or len(offer) > 65536:
+        raise HTTPException(400, "Invalid SDP offer")
+    async with httpx.AsyncClient(timeout=8, trust_env=False) as client:
+        try:
+            response = await client.post(
+                f"{GO2RTC.api_base}/api/webrtc", params={"src": source}, content=offer,
+                headers={**GO2RTC.headers, "Content-Type": "application/sdp"},
+            )
+            response.raise_for_status()
+        except httpx.HTTPError:
+            raise HTTPException(502, "Stream unavailable") from None
+    if not response.content.startswith(b"v=0"):
+        raise HTTPException(502, "Invalid video answer")
+    return Response(response.content, media_type="application/sdp")
+
+
+def _authorized(ws: WebSocket) -> bool:
+    return guard.allowed(ws) and db.session_valid(ws.cookies.get(SESSION_COOKIE))
+
+
+@app.websocket("/api/mse/{channel}")
+async def mse(ws: WebSocket, channel: int, hd: bool = False) -> None:
+    if not _authorized(ws):
+        await ws.close(code=4401)
+        return
+    source = _stream(channel, hd)
+    if not source:
+        await ws.close(code=4404)
+        return
+    await ws.accept()
+    try:
+        # This is a one-way media bridge. Do not forward arbitrary go2rtc commands.
+        hello = await asyncio.wait_for(ws.receive_json(), 5)
+        codecs = hello.get("value") if isinstance(hello, dict) and hello.get("type") == "mse" else None
+        if not isinstance(codecs, str) or len(codecs) > 512:
+            await ws.close(code=4400)
+            return
+        uri = GO2RTC.api_base.replace("http://", "ws://", 1) + "/api/ws?src=" + source
+        async with connect(uri, additional_headers=GO2RTC.headers, proxy=None, compression=None,
+                           open_timeout=5, close_timeout=1, max_queue=4, max_size=8 << 20) as upstream:
+            await upstream.send(json.dumps({"type": "mse", "value": codecs}))
+            check = 0
+            loop = asyncio.get_running_loop()
+            while True:
+                chunk = await asyncio.wait_for(upstream.recv(), 15)
+                if loop.time() >= check:
+                    if not _authorized(ws):
+                        await ws.close(code=4401)
+                        return
+                    check = loop.time() + 5
+                if isinstance(chunk, bytes):
+                    await ws.send_bytes(chunk)
+                else:
+                    info = json.loads(chunk)
+                    mime = info.get("value", "")
+                    if info.get("type") != "mse" or not isinstance(mime, str) or not mime.startswith("video/mp4"):
+                        break
+                    await ws.send_json({"type": "mse", "value": mime})
+    except WebSocketDisconnect:
+        return
+    except (WebSocketException, TimeoutError, OSError, ValueError, KeyError):
+        pass
+    await ws.close(code=1011)
+
+
+@app.websocket("/api/ws")
+async def websocket(ws: WebSocket) -> None:
+    if not _authorized(ws):
+        await ws.close(code=4401)
+        return
+    await ws.accept()
+    queue: asyncio.Queue = asyncio.Queue(maxsize=50)
+    loop = asyncio.get_running_loop()
+
+    class Bridge:
+        def put_nowait(self, message: dict) -> None:
+            def _put() -> None:
+                try:
+                    queue.put_nowait(message)
+                except asyncio.QueueFull:
+                    pass
+
+            loop.call_soon_threadsafe(_put)
+
+    check = 0
+    bridge = Bridge()
+    ENGINE.subscribe(bridge)
+    try:
+        while True:
+            if loop.time() >= check:
+                if not _authorized(ws):
+                    await ws.close(code=4401)
+                    return
+                check = loop.time() + 5
+            try:
+                message = await asyncio.wait_for(queue.get(), timeout=15)
+                await ws.send_json(message)
+            except asyncio.TimeoutError:
+                await ws.send_json({"type": "ping", "status": ENGINE.status()})
+    except WebSocketDisconnect:
+        pass
+    finally:
+        ENGINE.unsubscribe(bridge)
+
+
+@app.get("/")
+def index() -> FileResponse:
+    return FileResponse(WEB_DIR / "index.html")
+
+
+@app.get("/favicon.ico")
+def favicon() -> Response:
+    return Response(status_code=204)
+
+
+if WEB_DIR.exists():
+    app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")

@@ -1,0 +1,95 @@
+"""Application-boundary regressions. No live account or video is used."""
+import secrets
+from unittest.mock import Mock
+
+import pytest
+from fastapi.testclient import TestClient
+
+from cctv import app as server, db
+from cctv.paths import snapshots_dir
+
+
+@pytest.fixture
+def local(data_dir, monkeypatch):
+    address = "http://127.0.0.1:8787"
+    monkeypatch.setattr(server, "_start_runtime", lambda: None)
+    monkeypatch.setattr(server, "_stream_error", None)
+    monkeypatch.setattr(server, "discover_channels", Mock(return_value={
+        "channels": [1, 2], "ok": True, "auth_failed": False,
+    }))
+    with TestClient(server.app, base_url=address, headers={"origin": address},
+                    client=("127.0.0.1", 10000)) as client:
+        result = client.post("/api/setup", json={
+            "dvr_host": "127.0.0.1", "dvr_username": secrets.token_hex(),
+            "dvr_password": secrets.token_hex(), "dashboard_password": secrets.token_hex(),
+        })
+        assert result.status_code == 200
+        yield client
+
+
+def test_rescan_with_no_returned_login(local, monkeypatch):
+    username = db.get_meta("dvr_username")
+    settings = local.get("/api/settings")
+    assert username not in settings.text and "dvr_username" not in settings.json()
+    for changed in ({"dvr_host": "10.1.1.2"}, {"dvr_host": "127.0.0.1", "dvr_rtsp_port": 8000}):
+        assert local.post("/api/dvr", json={**changed, "dvr_password": secrets.token_hex()}).status_code == 400
+    assert server.discover_channels.call_count == 1
+    same = {"dvr_host": "127.0.0.1", "dvr_username": ""}
+    assert local.post("/api/dvr", json=same).status_code == 200
+    assert server.discover_channels.call_args.args[1] == username
+    monkeypatch.setattr(server.GO2RTC, "stop", server._auth_failed)
+    assert local.post("/api/dvr", json=same).status_code == 400
+    assert server.discover_channels.call_count == 2
+
+
+def test_missing_password_still_allows_settings(local, data_dir):
+    (data_dir / "dvr.password").write_bytes(b"corrupt")
+    assert not local.get("/api/settings").json()["dvr_password_set"]
+    assert local.post("/api/dvr", json={"dvr_host": "127.0.0.1"}).status_code == 400
+    assert server.discover_channels.call_count == 1
+
+
+def test_active_sighting_and_expired_session(local):
+    shot = snapshots_dir() / "active.jpg"
+    shot.write_bytes(b"sample")
+    sid = db.open_sighting(1, 1, "person", 2_000_000_000, str(shot))
+    row = local.get("/api/sightings").json()[0]
+    assert row["ended_at"] is None and row["snapshot_path"] == f"/api/media/sighting/{sid}"
+    assert local.get(row["snapshot_path"]).content == b"sample"
+    local.post("/api/logout")
+    assert local.get(row["snapshot_path"]).status_code == 401
+
+
+def test_shared_link_only_opens_shell(local):
+    site = {"sec-fetch-site": "cross-site", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document"}
+    local.headers.pop("origin")
+    assert local.get("/", headers=site).status_code == 200
+    assert local.get("/api/status", headers=site).status_code == 403
+    assert local.post("/api/setup", headers=site).status_code == 403
+    assert local.get("/", headers={**site, "sec-fetch-dest": "iframe"}).status_code == 403
+
+
+def test_relocated_login_page_and_assets(local, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    local.post("/api/logout")
+    assert local.get("/api/bootstrap").json()["setup_complete"] is True
+    index = local.get("/")
+    assert index.status_code == 200 and 'type="module"' in index.text
+    for asset in ("app.js", "ui.js", "settings.js", "player.js", "live.js", "app.css"):
+        response = local.get("/static/" + asset)
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+        assert ("javascript" if asset.endswith(".js") else "text/css") in response.headers["content-type"]
+
+
+def test_filter_settings_and_explicit_recorder_address(local):
+    assert local.get("/api/bootstrap").json()["default_host"] == ""
+    assert local.post("/api/dvr", json={}).status_code == 422
+    assert server.discover_channels.call_count == 1
+    path = "/api/settings"
+    selection = {"1": ["truck", "cow"], "2": ["dog"]}
+    assert local.post(path, json={"excluded_types": selection}).status_code == 200
+    assert local.post(path, json={"retention_days": 3}).status_code == 200
+    assert local.get(path).json()["excluded_types"] == selection
+    for invalid in ({"0": ["car"]}, {"1": ["typo"]}, {"__proto__": ["cat"]}):
+        assert local.post(path, json={"excluded_types": invalid}).status_code == 422
+    assert local.post(path, json={"excluded_types": {}}).json()["excluded_types"] == {}
