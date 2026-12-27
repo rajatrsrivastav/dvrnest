@@ -38,7 +38,17 @@ class SetupBody(DVRBody):
     dvr_password: str = Field(min_length=1, max_length=512)
 
 
+Username = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}$")]
+
+
+class AccountBody(Form):
+    username: Username
+    password: str = Field(min_length=8, max_length=512)
+    role: Literal["admin", "viewer"] = "viewer"
+
+
 class LoginBody(Form):
+    username: Username = "admin"
     password: str = Field(min_length=1, max_length=512)
 
 

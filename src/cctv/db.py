@@ -25,6 +25,17 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at REAL NOT NULL,
     expires_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS accounts (
+    username TEXT PRIMARY KEY,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL CHECK(role IN ('admin','viewer'))
+);
+CREATE TABLE IF NOT EXISTS audit (
+    id INTEGER PRIMARY KEY,
+    created_at REAL NOT NULL,
+    username TEXT NOT NULL,
+    action TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS cameras (
     id INTEGER PRIMARY KEY,
     channel INTEGER NOT NULL UNIQUE,
@@ -125,6 +136,9 @@ def db() -> Iterator[sqlite3.Connection]:
 def init_db() -> None:
     with db() as conn:
         conn.executescript(SCHEMA)
+        if "username" not in {r["name"] for r in conn.execute("PRAGMA table_info(sessions)")}:
+            # Sessions from the password-only dashboard belong to its original administrator.
+            conn.execute("ALTER TABLE sessions ADD COLUMN username TEXT NOT NULL DEFAULT 'admin'")
         fields = {r["name"] for r in conn.execute("PRAGMA table_info(lines)")}
         for name, spec in (("cooldown", "REAL NOT NULL DEFAULT 30"),
                            ("start_hour", "TEXT"), ("end_hour", "TEXT")):
@@ -175,29 +189,44 @@ def _digest(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def create_session(token: str, ttl: float) -> None:
+def create_session(token: str, ttl: float, username: str = "admin") -> None:
     now = time.time()
     with db() as conn:
         conn.execute(
-            "INSERT INTO sessions(token, created_at, expires_at) VALUES(?, ?, ?)",
-            (_digest(token), now, now + ttl),
+            "INSERT INTO sessions(token, created_at, expires_at, username) VALUES(?, ?, ?, ?)",
+            (_digest(token), now, now + ttl, username),
         )
 
 
-def session_valid(token: str | None) -> bool:
+def session_user(token: str | None) -> dict | None:
     if not token:
-        return False
-    now = time.time()
+        return None
     with db() as conn:
-        row = conn.execute(
-            "SELECT expires_at FROM sessions WHERE token = ?", (_digest(token),)
-        ).fetchone()
-        if not row:
-            return False
-        if row["expires_at"] < now:
-            conn.execute("DELETE FROM sessions WHERE token = ?", (_digest(token),))
-            return False
-        return True
+        row = conn.execute("""
+            SELECT s.username, CASE WHEN s.username='admin' THEN 'admin' ELSE a.role END AS role
+            FROM sessions s LEFT JOIN accounts a ON a.username=s.username
+            WHERE s.token=? AND s.expires_at>?
+        """, (_digest(token), time.time())).fetchone()
+        return dict(row) if row and row["role"] else None
+
+
+def session_valid(token: str | None) -> bool:
+    return session_user(token) is not None
+
+
+def audit(username: str, action: str) -> None:
+    with db() as conn:
+        conn.execute("INSERT INTO audit(created_at,username,action) VALUES(?,?,?)",
+                     (time.time(), username, action))
+        conn.execute("DELETE FROM audit WHERE id <= (SELECT MAX(id)-5000 FROM audit)")
+
+
+def account_hash(username: str) -> str | None:
+    if username == "admin":
+        return get_meta("dashboard_password_hash")
+    with db() as conn:
+        row = conn.execute("SELECT password_hash FROM accounts WHERE username=?", (username,)).fetchone()
+        return row[0] if row else None
 
 
 def delete_session(token: str | None) -> None:

@@ -24,7 +24,7 @@ from cctv.auth import (
 )
 from cctv.dvr import discover_channels
 from cctv.engine import ENGINE
-from cctv.forms import ArmBody, DVRBody, LineBody, LoginBody, SettingsBody, SetupBody, ZoneBody
+from cctv.forms import AccountBody, ArmBody, DVRBody, LineBody, LoginBody, SettingsBody, SetupBody, ZoneBody
 from cctv.go2rtc import Go2rtc
 from cctv.paths import clips_dir, snapshots_dir, data_dir, go2rtc_config_path
 from cctv.retention import start_retention_loop
@@ -148,9 +148,18 @@ def _token(request: Request) -> str | None:
     return request.cookies.get(SESSION_COOKIE)
 
 
-def require_auth(request: Request) -> None:
-    if not db.session_valid(_token(request)):
+def require_auth(request: Request) -> dict:
+    user = db.session_user(_token(request))
+    if not user:
         raise HTTPException(status_code=401, detail="Login required")
+    return user
+
+
+def require_admin(request: Request) -> str:
+    user = require_auth(request)
+    if user["role"] != "admin":
+        raise HTTPException(403, "Administrator access required.")
+    return user["username"]
 
 
 def public_settings() -> dict:
@@ -234,9 +243,10 @@ def bootstrap(request: Request) -> dict:
     }
 
 
-def _session(request: Request, **values) -> JSONResponse:
+def _session(request: Request, username: str = "admin", **values) -> JSONResponse:
     token = new_session_token()
-    db.create_session(token, SESSION_TTL_SECONDS)
+    db.create_session(token, SESSION_TTL_SECONDS, username)
+    db.audit(username, "Signed in")
     response = JSONResponse({"ok": True, **values})
     response.set_cookie(SESSION_COOKIE, token, httponly=True, samesite="strict",
                         secure=guard.remote(request), max_age=SESSION_TTL_SECONDS)
@@ -253,9 +263,11 @@ def setup(request: Request, body: SetupBody) -> JSONResponse:
 
 @app.post("/api/dvr")
 def rescan(request: Request, body: DVRBody) -> dict:
-    require_auth(request)
+    actor = require_admin(request)
     with _exclusive():
-        return {"ok": True, **_configure(body)}
+        result = _configure(body)
+        db.audit(actor, "Updated recorder connection")
+        return {"ok": True, **result}
 
 
 @app.post("/api/login")
@@ -265,12 +277,17 @@ def login(request: Request, body: LoginBody) -> JSONResponse:
         locked = GUARD.check()
         if locked:
             raise HTTPException(429, locked)
-        stored = db.get_meta("dashboard_password_hash")
+        username = body.username.lower()
+        stored = db.account_hash(username)
+        # Run the same scrypt work for unknown names. Do not log arbitrary submitted text.
+        if not stored:
+            hash_password(body.password)
         if not stored or not verify_password(body.password, stored):
             GUARD.failure()
-            raise HTTPException(401, "Wrong password")
+            db.audit(username if stored else "unknown", "Sign-in failed")
+            raise HTTPException(401, "Invalid username or password")
         GUARD.success()
-    return _session(request)
+        return _session(request, username)
 
 
 @app.post("/api/logout")
@@ -283,13 +300,13 @@ def logout(request: Request) -> JSONResponse:
 
 @app.get("/api/status")
 def status(request: Request) -> dict:
-    require_auth(request)
-    return {**ENGINE.status(), "auth_failed": _blocked(), "stream_error": _stream_error}
+    user = require_auth(request)
+    return {**user, **ENGINE.status(), "auth_failed": _blocked(), "stream_error": _stream_error}
 
 
 @app.get("/api/settings")
 def get_settings(request: Request) -> dict:
-    require_auth(request)
+    require_admin(request)
     return public_settings()
 
 
@@ -314,18 +331,68 @@ def _save(body: ArmBody) -> None:
 
 @app.post("/api/settings")
 def save_settings(request: Request, payload: SettingsBody) -> dict:
-    require_auth(request)
+    actor = require_admin(request)
     with _exclusive():
         _save(payload)
+        db.audit(actor, "Changed dashboard settings")
     return public_settings()
 
 
 @app.post("/api/arm")
 def set_arm(request: Request, payload: ArmBody) -> dict:
-    require_auth(request)
+    actor = require_admin(request)
     with _exclusive():
         _save(payload)
+        db.audit(actor, "Changed dashboard settings")
     return {"armed": ENGINE.status()["armed"], "arm_mode": ENGINE.settings()["arm_mode"]}
+
+
+@app.get("/api/users")
+def users(request: Request) -> list[dict]:
+    require_admin(request)
+    with db.db() as conn:
+        return [{"username": "admin", "role": "admin"}] + [
+            dict(r) for r in conn.execute("SELECT username,role FROM accounts ORDER BY username")
+        ]
+
+
+@app.post("/api/users")
+def create_user(request: Request, body: AccountBody) -> dict:
+    with _LOGIN:
+        actor = require_admin(request)
+        username = body.username.lower()
+        if username == "admin" or db.account_hash(username):
+            raise HTTPException(409, "That username is already in use.")
+        digest = hash_password(body.password)
+        with db.db() as conn:
+            conn.execute("INSERT INTO accounts(username,password_hash,role) VALUES(?,?,?)",
+                         (username, digest, body.role))
+        db.audit(actor, f"Created {body.role} account {username}")
+    return {"ok": True}
+
+
+@app.delete("/api/users/{username}")
+def remove_user(request: Request, username: str) -> dict:
+    with _LOGIN:
+        actor = require_admin(request)
+        username = username.lower()
+        if username in {"admin", actor}:
+            raise HTTPException(400, "Cannot remove the original administrator or your own account.")
+        with db.db() as conn:
+            if not conn.execute("DELETE FROM accounts WHERE username=?", (username,)).rowcount:
+                raise HTTPException(404, "Account not found.")
+            conn.execute("DELETE FROM sessions WHERE username=?", (username,))
+        db.audit(actor, f"Removed account {username}")
+    return {"ok": True}
+
+
+@app.get("/api/audit")
+def audit(request: Request) -> list[dict]:
+    require_admin(request)
+    with db.db() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT created_at,username,action FROM audit ORDER BY id DESC LIMIT 200"
+        )]
 
 
 @app.get("/api/cameras")
@@ -342,15 +409,17 @@ def get_zones(camera_id: int, request: Request) -> list[dict]:
 
 @app.post("/api/zones")
 def save_zone(body: ZoneBody, request: Request) -> dict:
-    require_auth(request)
+    actor = require_admin(request)
     zone_id = db.save_zone(body.model_dump())
+    db.audit(actor, "Saved zone")
     return {"id": zone_id}
 
 
 @app.delete("/api/zones/{zone_id}")
 def remove_zone(zone_id: int, request: Request) -> dict:
-    require_auth(request)
+    actor = require_admin(request)
     db.delete_zone(zone_id)
+    db.audit(actor, "Removed zone")
     return {"ok": True}
 
 
@@ -362,15 +431,17 @@ def get_lines(camera_id: int, request: Request) -> list[dict]:
 
 @app.post("/api/lines")
 def save_line(body: LineBody, request: Request) -> dict:
-    require_auth(request)
+    actor = require_admin(request)
     line_id = db.save_line(body.model_dump())
+    db.audit(actor, "Saved line")
     return {"id": line_id}
 
 
 @app.delete("/api/lines/{line_id}")
 def remove_line(line_id: int, request: Request) -> dict:
-    require_auth(request)
+    actor = require_admin(request)
     db.delete_line(line_id)
+    db.audit(actor, "Removed line")
     return {"ok": True}
 
 
@@ -395,8 +466,9 @@ def alerts(request: Request) -> list[dict]:
 
 @app.post("/api/alerts/{alert_id}/ack")
 def ack(alert_id: int, request: Request) -> dict:
-    require_auth(request)
+    actor = require_admin(request)
     db.ack_alert(alert_id)
+    db.audit(actor, "Acknowledged alert")
     return {"ok": True}
 
 
