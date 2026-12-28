@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
-from cctv import archive, db, evidence, guard, recording
+from cctv import xiaomi, archive, db, evidence, guard, recording
 from cctv.recording import RECORDER
 from cctv.auth import (
     SESSION_COOKIE, SESSION_TTL_SECONDS, LoginGuard, hash_password, new_session_token, verify_password
@@ -26,6 +26,7 @@ from cctv.auth import (
 from cctv.dvr import discover_channels
 from cctv.engine import ENGINE
 from cctv.forms import (
+    SetupSession, XiaomiAccount, XiaomiCamera, XiaomiChallenge, XiaomiLogin, XiaomiRegion, XiaomiRemove,
     AccountBody, ArmBody, DVRBody, LineBody, LoginBody, RowID, SettingsBody, SetupBody, ZoneBody,
 )
 from cctv.go2rtc import Go2rtc
@@ -33,12 +34,13 @@ from cctv.notify import destination_update
 from cctv.paths import data_dir, go2rtc_config_path
 from cctv.retention import start_retention_loop
 from cctv.secrets import (
-    load_dvr_password, password_backend, store_dvr_password,
+    xiaomi_token, load_dvr_password, password_backend, store_dvr_password,
     load_notification_secrets, save_notification_secrets,
 )
 
 log = logging.getLogger("cctv.app")
 WEB_DIR = Path(__file__).resolve().parent / "web"
+MI = xiaomi.Session()
 GO2RTC = Go2rtc()
 ENGINE.relay = GO2RTC
 GUARD = LoginGuard()
@@ -75,19 +77,29 @@ def _migrate() -> None:
         legacy.unlink()
 
 
-def _start_runtime(verified_password: str | None = None) -> None:
+def _start_runtime(verified_password: str | None = None, *, xiaomi_only=False) -> None:
     global _stream_error
     _stream_error = None
-    if _blocked() or not db.is_setup_complete():
+    if not db.is_setup_complete():
         return
     try:
-        password = verified_password or load_dvr_password()
-        if not password:
+        rows = db.list_cameras()
+        host = db.get_meta("dvr_host", "")
+        password = (verified_password or load_dvr_password()) if host and not _blocked() and not xiaomi_only else None
+        if xiaomi_only:
+            _stream_error = "DVR paused. Check the recorder in Settings."
+        elif not password and host and not _blocked():
             _stream_error = ("This computer could not read the saved DVR login. No login was attempted. "
                              "An administrator can retry in Settings on the DVR network.")
-            return
-        GO2RTC.write_config(db.get_meta("dvr_host"), db.get_meta("dvr_username"), password,
-                            db.list_cameras(), port=int(db.get_meta("dvr_rtsp_port", "554")))
+        if not password:
+            rows = [c for c in rows if c["source_type"] == "xiaomi" and c["enabled"]]
+            if not rows:
+                return
+        GO2RTC.write_config(host, db.get_meta("dvr_username"), password,
+                            rows, port=int(db.get_meta("dvr_rtsp_port", "554")))
+        if any(c["source_type"] == "xiaomi" and c["enabled"] and
+               not GO2RTC.has_stream(c["channel"]) for c in rows):
+            _stream_error = "Xiaomi account unavailable. Sign in again in Settings."
         GO2RTC.start()
         ENGINE.reload()
         RECORDER.start(GO2RTC)
@@ -104,11 +116,13 @@ def _monitor(stop: threading.Event) -> None:
         with _RUNTIME:
             if stop.is_set():
                 return
-            if _blocked():
+            MI.expire()
+            if _blocked() and GO2RTC.has_dvr:
                 if ENGINE.running or GO2RTC.proc:
                     ENGINE.stop()
                     RECORDER.stop()
                     GO2RTC.stop()
+                    _start_runtime()
             elif GO2RTC.proc and GO2RTC.proc.poll() is not None:
                 ENGINE.stop()
                 RECORDER.stop()
@@ -136,10 +150,12 @@ async def lifespan(app):
         finally:
             stop.set()
             monitor.join()
+            MI.reset()
             cleanup.join()
             ENGINE.stop()
             RECORDER.stop()
             GO2RTC.stop()
+            GO2RTC.clear_config()
 
 
 app = FastAPI(title="DVRNest", openapi_url=None, lifespan=lifespan)
@@ -183,6 +199,7 @@ def public_settings() -> dict:
         webhook_configured=bool(secrets.get("webhook_url")),
         dvr_password_set=backend != "none",
         password_backend=backend,
+        xiaomi_accounts=db.get_json("xiaomi_accounts", {}),
         dvr_host=db.get_meta("dvr_host", ""),
         dvr_rtsp_port=int(db.get_meta("dvr_rtsp_port", "554")),
         setup_complete=db.is_setup_complete(),
@@ -230,7 +247,7 @@ def _configure(body: DVRBody) -> dict:
     # return 403 for an unassigned channel beyond the last working camera.
     known = None
     if same_recorder and _blocked():
-        known = [c["channel"] for c in db.list_cameras() if c["enabled"]] or None
+        known = [c["channel"] for c in db.list_cameras() if c["enabled"] and c["source_type"] == "dvr"] or None
     result = discover_channels(body.dvr_host, username, password, port=body.dvr_rtsp_port,
                                known_channels=known)
     if result["auth_failed"]:
@@ -247,17 +264,18 @@ def _configure(body: DVRBody) -> dict:
         # opt-in to recording must not silently apply to unrelated cameras.
         settings = db.get_json("settings", {})
         if "recording" in settings:
-            settings["recording"]["modes"] = {}
+            keep = {str(c["id"]) for c in db.list_cameras() if c["source_type"] == "xiaomi"}
+            modes = settings["recording"].get("modes", {})
+            settings["recording"]["modes"] = {k: v for k, v in modes.items() if k in keep}
             db.set_json("settings", settings)
         with db.db() as conn:
-            conn.execute("DELETE FROM recording_windows")
+            conn.execute("DELETE FROM recording_windows WHERE camera_id IN (SELECT id FROM cameras WHERE source_type='dvr')")
     db.set_meta("dvr_host", body.dvr_host)
     db.set_meta("dvr_username", username)
     db.set_meta("dvr_rtsp_port", str(body.dvr_rtsp_port))
     db.upsert_cameras(result["channels"])
     if isinstance(body, SetupBody):
-        db.set_json("settings", SettingsBody().model_dump(exclude=set(_SECRET_FIELDS)))
-        db.set_meta("dashboard_password_hash", hash_password(body.dashboard_password))
+        _finish_setup(body)
     archive.reset()
     db.set_meta("dvr_auth_failed", "0")
     # Use exactly the login that passed discovery without a second Keychain read.
@@ -284,19 +302,179 @@ def _session(request: Request, username: str = "admin", **values) -> JSONRespons
     return response
 
 
+@app.post("/api/setup/session")
+def setup_session(body: SetupSession):
+    with _exclusive():
+        if db.is_setup_complete():
+            raise HTTPException(403, "Already configured.")
+        key = MI.begin(hash_password(body.dashboard_password))
+        response = JSONResponse({"ok": True})
+        response.set_cookie("mi_setup", key, httponly=True, samesite="strict", max_age=1800)
+        return response
+
+
+def _setup_owner(request):
+    MI.expire()
+    if not MI.setup_key or request.cookies.get("mi_setup") != MI.setup_key:
+        raise HTTPException(403, "Start Xiaomi setup on this computer first.")
+    return MI.setup_key
+
+
+@contextmanager
+def _mi_access(request, *, setup=False):
+    with _exclusive():
+        MI.expire()
+        if setup and not db.is_setup_complete():
+            owner = _setup_owner(request)
+        else:
+            require_admin(request)
+            owner = _token(request)
+        try:
+            yield owner
+        except HTTPException:
+            raise
+        except Exception:
+            # HTTP, provider and YAML exceptions may contain raw credentials.
+            raise HTTPException(502, "Xiaomi unavailable. Check go2rtc, account access and region.") from None
+
+
+def _remember(uid, token, region):
+    try:
+        xiaomi_token(uid, token)
+    except Exception:
+        raise HTTPException(503, "Could not save Xiaomi login. Check access to local secret storage.") from None
+    accounts = db.get_json("xiaomi_accounts", {})
+    accounts[uid] = region
+    db.set_json("xiaomi_accounts", accounts)
+
+
+def _mi_token(uid):
+    if db.is_setup_complete():
+        value = xiaomi_token(uid) if uid in db.get_json("xiaomi_accounts", {}) else None
+    else:
+        value = MI.pending.get(uid, (None, None))[0]
+    if not value:
+        raise HTTPException(400, "Sign in to this Xiaomi account first.")
+    return value
+
+
+def _restart():
+    ENGINE.stop()
+    RECORDER.stop()
+    GO2RTC.stop()
+    GO2RTC.clear_config()
+    _start_runtime()
+
+
+@app.post("/api/xiaomi/login")
+def mi_login(request: Request, body: XiaomiLogin | XiaomiChallenge):
+    with _mi_access(request, setup=True) as owner:
+        result = MI.sign_in(owner, body)
+        if isinstance(result, dict):
+            return result
+        uid, token, region = result
+        if db.is_setup_complete():
+            _remember(uid, token, region)
+            if any(c["enabled"] and c["source_type"] == "xiaomi" and
+                   json.loads(c["source_meta"])["account_id"] == uid for c in db.list_cameras()):
+                _restart()
+        else:
+            MI.pending[uid] = (token, region)
+        return {"account_id": uid, "region": region}
+
+
+@app.post("/api/xiaomi/devices")
+def mi_devices(request: Request, body: XiaomiRegion):
+    with _mi_access(request, setup=True):
+        return xiaomi.devices(body, _mi_token(body.account_id))
+
+
+@app.post("/api/xiaomi/test")
+def mi_test(request: Request, body: XiaomiCamera):
+    with _mi_access(request, setup=True):
+        return xiaomi.test_video(body, _mi_token(body.account_id), GO2RTC, db.list_cameras())
+
+
+@app.post("/api/xiaomi/save")
+def mi_save(request: Request, body: XiaomiCamera):
+    with _mi_access(request):
+        _mi_token(body.account_id)
+        cid = db.save_xiaomi(body)
+        _restart()
+        return {"camera_id": cid, "warning": _stream_error}
+
+
+@app.post("/api/xiaomi/remove")
+def mi_remove(request: Request, body: XiaomiRemove):
+    with _mi_access(request):
+        cam = db.get_camera(body.camera_id)
+        if not cam or cam["source_type"] != "xiaomi":
+            raise HTTPException(404, "Unknown Xiaomi camera.")
+        db.update_camera(cam["id"], enabled=0, online=0, occupancy=0)
+        _restart()
+        return {"ok": True}
+
+
+@app.post("/api/xiaomi/disconnect")
+def mi_disconnect(request: Request, body: XiaomiAccount):
+    with _mi_access(request, setup=True):
+        uid = body.account_id
+        if not db.is_setup_complete():
+            MI.pending.pop(uid, None)
+            return {"ok": True}
+        accounts = db.get_json("xiaomi_accounts", {})
+        if uid not in accounts:
+            raise HTTPException(404, "Account unavailable.")
+        xiaomi_token(uid, delete=True)
+        del accounts[uid]
+        db.set_json("xiaomi_accounts", accounts)
+        with db.db() as conn:
+            conn.execute("""UPDATE cameras SET enabled=0,online=0,occupancy=0
+                WHERE source_type='xiaomi' AND json_extract(source_meta,'$.account_id')=?""", (uid,))
+        _restart()
+        return {"ok": True}
+
+
+def _finish_setup(body):
+    for uid in {cam.account_id for cam in body.xiaomi}:
+        _remember(uid, *MI.pending[uid])
+    for camera in body.xiaomi:
+        db.save_xiaomi(camera)
+    db.set_json("settings", SettingsBody().model_dump(exclude=set(_SECRET_FIELDS)))
+    db.set_meta("dashboard_password_hash", hash_password(body.dashboard_password))
+    MI.reset()
+
+
 @app.post("/api/setup")
 def setup(request: Request, body: SetupBody) -> JSONResponse:
     with _exclusive():
         if db.is_setup_complete():
             raise HTTPException(400, "Setup is already complete")
-        return _session(request, **_configure(body), password_backend=password_backend())
+        if body.xiaomi:
+            _setup_owner(request)
+            if not verify_password(body.dashboard_password, MI.digest):
+                raise HTTPException(400, "Dashboard password changed. Restart Xiaomi pairing.")
+            for camera in body.xiaomi:
+                _mi_token(camera.account_id)
+        if body.dvr_host:
+            result = _configure(body)
+        else:
+            _finish_setup(body)
+            _start_runtime()
+            result = {"channels": [], "warning": _stream_error}
+        return _session(request, **result, password_backend=password_backend())
 
 
 @app.post("/api/dvr")
 def rescan(request: Request, body: DVRBody) -> dict:
     actor = require_admin(request)
     with _exclusive():
-        result = _configure(body)
+        try:
+            result = _configure(body)
+        except HTTPException:
+            if not GO2RTC.proc and any(c["enabled"] and c["source_type"] == "xiaomi" for c in db.list_cameras()):
+                _start_runtime(xiaomi_only=True)
+            raise
         db.audit(actor, "Updated recorder connection")
         return {"ok": True, **result}
 
@@ -600,9 +778,12 @@ def media(kind: str, record_id: RowID, request: Request, download: bool = False)
 
 
 def _stream(channel: int, hd: bool) -> str | None:
-    if _blocked() or not any(c["channel"] == channel and c["enabled"] for c in db.list_cameras()):
+    cam = next((c for c in db.list_cameras() if c["channel"] == channel and c["enabled"]), None)
+    if not cam:
         return None
-    return GO2RTC.stream_name(channel, hd)
+    if cam["source_type"] == "xiaomi":
+        return GO2RTC.stream_name(channel)
+    return None if _blocked() else GO2RTC.stream_name(channel, hd)
 
 
 @app.post("/api/webrtc/{channel}")

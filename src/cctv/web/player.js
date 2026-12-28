@@ -112,7 +112,7 @@ function mse(video, target, signal, fail, expired) {
 }
 
 // Prefer HD in the detail view, but keep it usable on sub-stream-only DVRs.
-export function playStream(video, channel, hd, status, expired) {
+export function playStream(video, channel, hd, status, expired, mi = false) {
   // Tailscale Serve forwards HTTP and WebSocket traffic. Its clients cannot
   // reach the peer connection listener bound to this computer's loopback.
   const remote = location.hostname?.endsWith(".ts.net");
@@ -130,7 +130,7 @@ export function playStream(video, channel, hd, status, expired) {
     active = new AbortController();
     const { signal } = active;
     const target = Number(channel) + "?hd=" + useHD;
-    const quality = useHD ? "HD" : "SD";
+    const quality = mi ? "Mi Home" : useHD ? "HD" : "SD";
     const mode = useMSE ? "MSE" : "WebRTC";
     status("Connecting · " + quality, false);
 
@@ -141,7 +141,7 @@ export function playStream(video, channel, hd, status, expired) {
       else if (useHD) retry = setTimeout(() => start(false, remote), 0);
       else {
         status("No video · Retrying", false);
-        retry = setTimeout(() => start(hd, remote), Math.min(30000, 1500 * 2 ** failures++));
+        retry = setTimeout(() => start(hd, remote), Math.min(30000, (mi ? 5000 : 1500) * 2 ** failures++));
       }
     }
 

@@ -36,7 +36,7 @@ export function live(page, status, selected, choose, expired) {
     ${!cameras.length ? "No cameras connected." : ""}`);
 
   const channels = new Map();
-  let hd = !!current;
+  let hd = !!current && current.source_type !== "xiaomi";
   for (const cam of shown) {
     const tile = $("cam-" + cam.id);
     if (!current) tile.onclick = () => choose(cam.id);
@@ -73,7 +73,7 @@ export function live(page, status, selected, choose, expired) {
     }
     function connectVisible() {
       if (blocked || !visible) pause();
-      else if (!stop) stop = playStream(video, cam.channel, hd, setQuality, expired);
+      else if (!stop) stop = playStream(video, cam.channel, hd, setQuality, expired, cam.source_type === "xiaomi");
     }
     // Avoid keeping dozens of hardware decoders alive well below the fold.
     if (!current && shown.length > 6 && window.IntersectionObserver) {
@@ -118,6 +118,7 @@ export function live(page, status, selected, choose, expired) {
     channels.set(cam.id, feed);
     if (current) {
       $("back").onclick = () => choose(null);
+      $("quality").hidden = cam.source_type === "xiaomi";
       $("quality").onclick = event => {
         hd = !hd;
         event.currentTarget.textContent = hd ? "Use sub-stream" : "Try HD";
@@ -131,9 +132,10 @@ export function live(page, status, selected, choose, expired) {
     if (signature(status.cameras) !== signature(next.cameras)) return choose(selected);
     status = next;
     let online = 0;
-    const blocked = next.auth_failed || !!next.stream_error;
+
     for (const cam of next.cameras) {
       if (!channels.has(cam.id)) continue;
+      const blocked = cam.stream_available === false || (cam.source_type !== "xiaomi" && next.auth_failed);
       if (cam.online && !blocked) ++online;
       channels.get(cam.id).update(cam, blocked);
     }

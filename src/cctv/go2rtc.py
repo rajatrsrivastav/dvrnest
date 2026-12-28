@@ -27,6 +27,8 @@ import httpx
 
 from cctv.dvr import INPUT_ARGS, media_env, rejection_status, rtsp_input
 from cctv.paths import go2rtc_bin
+from cctv.forms import XiaomiCamera
+from cctv.secrets import xiaomi_token
 
 log = logging.getLogger("cctv.go2rtc")
 LOOPBACK = "127.0.0.1"
@@ -179,10 +181,28 @@ def _h264_encoder() -> str:
     return "-c:v libx264 -pix_fmt yuv420p -threads 2 -preset:v ultrafast -tune:v zerolatency"
 
 
+def empty_pipe(path, deadline, stop=None):
+    """Give go2rtc an empty document on each config read without blocking shutdown."""
+    import errno
+    import os
+
+    while time.monotonic() < deadline and not (stop and stop.is_set()):
+        try:
+            os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+            return
+        except OSError as exc:
+            if exc.errno != errno.ENXIO:
+                raise
+            time.sleep(0.03)
+    raise TimeoutError
+
+
 class Go2rtc:
     def __init__(self) -> None:
         self.proc: subprocess.Popen | None = None
         self._server: _SourceServer | None = None
+        self._xiaomi: dict[str, str] = {}
+        self._tokens: dict[str, str] = {}
         self._sources: dict[str, bytes] = {}
         self._ports = (1984, 8556, 8557)
         self._password = secrets.token_urlsafe(32)
@@ -204,6 +224,25 @@ class Go2rtc:
         # Don't put a predictable stream path on a shared workstation.
         return f"{self._prefix}_cam{int(channel)}" + ("_hd" if hd else "")
 
+    def set_account(self, uid: str, token: str):
+        """Load a discovery-only account before starting the private relay."""
+        self._tokens[uid] = token
+
+    def has_stream(self, channel: int) -> bool:
+        name = self.stream_name(channel)
+        return name in self._xiaomi or (not self.auth_failed and name in self._sources)
+
+    @property
+    def has_dvr(self):
+        return bool(self._sources)
+
+    def clear_config(self):
+        if self.proc:
+            raise RuntimeError("Stop the relay before clearing inputs")
+        self._sources.clear()
+        self._tokens.clear()
+        self._xiaomi.clear()
+
     def local_url(self, channel: int) -> str:
         return f"rtsp://{LOOPBACK}:{self._ports[1]}/{self.stream_name(channel)}"
 
@@ -224,14 +263,31 @@ class Go2rtc:
         self.on_auth_failure()
 
     def write_config(self, host: str, username: str, password: str,
-                     cameras: list[dict], port: int = 554) -> None:
+                     cameras: list[dict], port: int = 554, *, tokens=None) -> None:
         """Prepare an in-memory configuration without creating any files."""
         self._prefix = secrets.token_hex(16)
+        self._xiaomi.clear()
+        self._tokens.clear()
+        for cam in cameras:
+            if not cam.get("enabled", 1) or cam.get("source_type") != "xiaomi":
+                continue
+            meta = cam["source_meta"]
+            c = XiaomiCamera(name=cam["name"], **(json.loads(meta) if isinstance(meta, str) else meta))
+            uid = c.account_id
+            if uid not in self._tokens:
+                token = tokens.get(uid) if tokens is not None else xiaomi_token(uid)
+                if not token:
+                    continue
+                self._tokens[uid] = token
+            self._xiaomi[self.stream_name(cam["channel"])] = (
+                f"xiaomi://{uid}:{c.region}@{c.lan_ip}?did={c.did}&model={c.model}"
+                f"&subtype={c.subtype}&transport={c.transport}"
+            )
         self._sources = {
             self.stream_name(cam["channel"], hd=subtype == 0): rtsp_input(
                 host, username, password, int(cam["channel"]), subtype, port
             )
-            for cam in cameras if cam.get("enabled", 1)
+            for cam in cameras if cam.get("enabled", 1) and cam.get("source_type", "dvr") == "dvr"
             for subtype in (1, 0)
         }
         self.auth_failed = False
@@ -247,15 +303,16 @@ class Go2rtc:
                        "filters": {"loopback": True, "candidates": [LOOPBACK]}},
             "log": {"level": "error"},
             "ffmpeg": {"h264": _h264_encoder()},
+            "xiaomi": self._tokens,
             "streams": {
                 name: [
                     f"http://{LOOPBACK}:{source_port}/{name}#header=Authorization: Bearer {key}",
                     f"ffmpeg:{name}#video=h264",
                 ] for name in self._sources
-            },
+            } | {name: [url, f"ffmpeg:{name}#video=h264"] for name, url in self._xiaomi.items()},
         }).encode()
 
-    def start(self) -> None:
+    def start(self, *, patch_pipe=None) -> None:
         binary = go2rtc_bin()
         if not binary.is_file():
             raise RuntimeError("go2rtc is missing. Run setup first.")
@@ -270,11 +327,14 @@ class Go2rtc:
         threading.Thread(target=server.serve_forever, args=(0.1,),
                          name="camera-inputs", daemon=True).start()
         try:
+            extra = ["-config", str(patch_pipe)] if patch_pipe else []
             self.proc = subprocess.Popen(
-                [str(binary), "-config", "/dev/stdin"],
+                [str(binary), *extra, "-config", "/dev/stdin"],
                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 env=media_env(),
             )
+            if patch_pipe:
+                empty_pipe(patch_pipe, time.monotonic() + 5)
             with self.proc.stdin:
                 self.proc.stdin.write(self._config(server.server_port, server.inputs.key))
             deadline = time.monotonic() + 8

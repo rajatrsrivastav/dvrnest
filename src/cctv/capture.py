@@ -49,12 +49,14 @@ class FrameGrabber:
         on_frame: Callable[[np.ndarray], None],
         on_status: Callable[[bool, str], None] | None = None,
         width: int = 1280,
+        retry_floor: float = 1.0,
     ):
         # Only accept the relay's exact URL shape, including a single stream
         # name, so no nested URL or additional manifest directive is possible.
         source = re.fullmatch(r"rtsp://127\.0\.0\.1:(\d{1,5})/[A-Za-z0-9_-]+", url, re.ASCII)
         if not source or not 1 <= int(source[1]) <= 65535:
             raise ValueError("Capture requires a credential-free local restream")
+        self.retry_floor = retry_floor
         self.url = url
         self.fps = fps
         self.on_frame = on_frame
@@ -106,7 +108,7 @@ class FrameGrabber:
                       "-c:v", "ppm", "pipe:1"]
 
     def _run(self) -> None:
-        backoff = 1.0
+        backoff = self.retry_floor
         use_hw = sys.platform == "darwin"
         while not self._stop.is_set():
             try:
@@ -123,14 +125,16 @@ class FrameGrabber:
             if self._stop.is_set():
                 return
             if self.online:
-                backoff = 1.0
+                backoff = self.retry_floor
                 self._set_online(False, "reconnecting")
             elif use_hw:
+                if self.retry_floor > 1 and self._stop.wait(backoff):
+                    return
                 use_hw = False  # Try software once per reconnect cycle.
                 continue
             if self._stop.wait(backoff):
                 return
-            backoff = min(backoff * 2, 15.0)
+            backoff = min(backoff * 2, 60 if self.retry_floor > 1 else 15)
             use_hw = sys.platform == "darwin"
 
     def _loop_once(self, use_hw: bool) -> None:

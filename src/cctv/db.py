@@ -143,6 +143,11 @@ def db() -> Iterator[sqlite3.Connection]:
 def init_db() -> None:
     with db() as conn:
         conn.executescript(SCHEMA)
+        columns = {r["name"] for r in conn.execute("PRAGMA table_info(cameras)")}
+        if "source_type" not in columns:
+            conn.execute("ALTER TABLE cameras ADD COLUMN source_type TEXT NOT NULL DEFAULT 'dvr'")
+        if "source_meta" not in columns:
+            conn.execute("ALTER TABLE cameras ADD COLUMN source_meta TEXT NOT NULL DEFAULT '{}'")
         if "username" not in {r["name"] for r in conn.execute("PRAGMA table_info(sessions)")}:
             # Sessions from the password-only dashboard belong to its original administrator.
             conn.execute("ALTER TABLE sessions ADD COLUMN username TEXT NOT NULL DEFAULT 'admin'")
@@ -190,7 +195,7 @@ def set_json(key: str, value: Any) -> None:
 
 
 def is_setup_complete() -> bool:
-    return bool(get_meta("dashboard_password_hash")) and bool(get_meta("dvr_host"))
+    return bool(get_meta("dashboard_password_hash"))
 
 
 def _digest(token: str) -> str:
@@ -256,9 +261,25 @@ def upsert_cameras(channels: list[int]) -> None:
         if channels:
             placeholders = ",".join("?" * len(channels))
             conn.execute(
-                f"UPDATE cameras SET enabled = CASE WHEN channel IN ({placeholders}) THEN 1 ELSE 0 END",
+                f"UPDATE cameras SET enabled = CASE WHEN channel IN ({placeholders}) THEN 1 ELSE 0 END WHERE source_type='dvr'",
                 channels,
             )
+
+
+def save_xiaomi(camera) -> int:
+    # Reserve a separate positive channel range for relay names. Keep old IDs
+    # and history when a device is removed and later paired again.
+    meta = camera.model_dump_json(exclude={"name"})
+    with db() as conn:
+        row = conn.execute("""SELECT id FROM cameras WHERE source_type='xiaomi'
+                              AND json_extract(source_meta, '$.did')=?""", (camera.did,)).fetchone()
+        if row:
+            conn.execute("UPDATE cameras SET name=?,source_meta=?,enabled=1 WHERE id=?",
+                         (camera.name, meta, row["id"]))
+            return row["id"]
+        return conn.execute("""INSERT INTO cameras(channel,name,source_type,source_meta)
+            SELECT max(1000000,coalesce(max(channel),0)+1),?,'xiaomi',? FROM cameras""",
+                            (camera.name, meta)).lastrowid
 
 
 def list_cameras() -> list[dict]:

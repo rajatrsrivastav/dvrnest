@@ -62,7 +62,7 @@ def reset() -> None:
 
 def _manifest(body: ArchiveRequest, relay: Go2rtc) -> bytes:
     cam = db.get_camera(body.camera_id)
-    if not cam or not cam["enabled"]:
+    if not cam or not cam["enabled"] or cam.get("source_type") == "xiaomi":
         raise HTTPException(404, "Camera unavailable.")
     zone = ZoneInfo(body.timezone or "UTC")
     start, end = (datetime.fromtimestamp(t, zone).strftime("%Y_%m_%d_%H_%M_%S")

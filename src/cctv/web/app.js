@@ -1,4 +1,5 @@
 import { $, html, render, api, post, onSubmit, toast, cameraNotice } from "./ui.js";
+import { xiaomi } from "./xiaomi.js";
 import { socketURL } from "./player.js";
 import { live } from "./live.js";
 import { dvrFields, connectDvr, recorderLogin, settings } from "./settings.js";
@@ -19,6 +20,7 @@ function gate(setup, host) {
   dispose?.();
   dispose = null;
   render(app, html`<main class="gate">
+    <div class="access stack">
     <form method="post" class="panel stack" id="access">
       ${brand}
       ${setup ? html`
@@ -26,17 +28,30 @@ function gate(setup, host) {
         <p>Create a password for this dashboard. For the DVR, use the device login, which may differ from your iCMOB account.</p>
         <label>Dashboard password<input type="password" name="dashboard_password" autocomplete="new-password" required minlength="8" placeholder="At least 8 characters"></label>
         <hr>
-        ${dvrFields({ dvr_host: host }, true)}` : html`
+        <label>Camera source<select id="source"><option value="dvr">CP Plus / Dahua DVR</option>
+          <option value="mi">Xiaomi Mi Home</option><option value="both">DVR and Xiaomi</option></select></label>
+        <fieldset id="recorder" class="stack">${dvrFields({ dvr_host: host }, true)}</fieldset>` : html`
         <h1>Sign in to DVRNest</h1>
         <p>Use your dashboard account. If the recorder rejected its login, an administrator can reconnect after signing in.</p>
         <label>Dashboard username<input type="text" name="username" autocomplete="username" placeholder="admin" autocapitalize="none" maxlength="32" spellcheck="false"></label>
         <label>Dashboard password<input type="password" name="password" autocomplete="current-password" required></label>`}
       <output role="status"></output>
-      <button class="primary" type="submit">${setup ? "Detect cameras" : "Open dashboard"}</button>
+      ${setup ? "" : html`<button class="primary" type="submit">Open dashboard</button>`}
       <small>Video is processed on the dashboard computer.</small>
     </form>
+    ${setup ? html`<section class="panel stack mi" id="mi" hidden></section>
+      <button form="access" id="finish" class="primary" type="submit">Finish setup</button>` : ""}
+    </div>
   </main>`);
-  if (setup) connectDvr($("access"), null, dashboard);
+  if (setup) {
+    const form = $("access");
+    const devices = xiaomi($("mi"), form.elements.dashboard_password);
+    $("source").onchange = () => {
+      $("recorder").hidden = $("recorder").disabled = $("source").value === "mi";
+      $("mi").hidden = $("source").value === "dvr";
+    };
+    connectDvr(form, null, dashboard, () => $("mi").hidden ? null : devices());
+  }
   else onSubmit($("access"), async (_, data) => {
     await post("login", { username: data.get("username").trim() || "admin", password: data.get("password") });
     await dashboard();
@@ -82,7 +97,7 @@ async function dashboard(result) {
     $("armed").className = next.armed ? "good" : "warn";
     if (admin) $("toggle").textContent = next.armed ? "Disarm" : "Arm";
     const r = next.resources || {};
-    const backend = next.auth_failed || next.stream_error ? "Video paused"
+    const backend = (next.auth_failed || next.stream_error) && !next.cameras.some(c => c.online) ? "Video paused"
       : next.model_error ? "Detection unavailable"
       : next.model_ready === false ? "Starting detection…" : next.backend;
     $("resources").textContent = [
@@ -191,7 +206,8 @@ async function dashboard(result) {
     finally { button.disabled = false; }
   };
   update(initial);
-  navigate(admin && initial.auth_failed ? "DVR login" : "Live");
+  const hasMi = initial.cameras.some(c => c.enabled && c.source_type === "xiaomi");
+  navigate(admin && initial.auth_failed && !hasMi ? "DVR login" : "Live");
   connect();
   if (result?.warning) toast(result.warning);
   polling = setInterval(refresh, 5000);

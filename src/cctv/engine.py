@@ -107,10 +107,13 @@ class Engine:
                     db.update_camera(cid, online=0, occupancy=0)
                     if not cam.get("enabled", 1):
                         continue
+                    if getattr(self.relay, "proc", None) and not self.relay.has_stream(cam["channel"]):
+                        continue
                     self.trackers[cid] = Tracker(next_id=self._next_id)
                     self.buffers[cid] = RingBuffer(fps=fps)
                     self.grabbers[cid] = FrameGrabber(
                         url=self.relay.local_url(cam["channel"]), fps=fps,
+                        retry_floor=5 if cam.get("source_type") == "xiaomi" else 1,
                         on_frame=lambda frame, cid=cid: self._on_frame(cid, frame),
                         on_status=lambda online, detail, cid=cid: self._on_status(cid, online),
                     )
@@ -373,6 +376,8 @@ class Engine:
                 processes.append(grabber._proc)
             cameras.append({
                 **cam,
+                "stream_available": bool(self.relay and getattr(self.relay, "proc", None)
+                                         and self.relay.has_stream(cam["channel"])),
                 "fps": overlay.get("fps", 0),
                 "occupancy": overlay.get("occupancy", 0),
                 "decode": grabber.decode_backend if grabber else None,

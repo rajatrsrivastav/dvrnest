@@ -35,10 +35,73 @@ class DVRBody(Form):
         return str(ip)
 
 
-class SetupBody(DVRBody):
-    dvr_username: Label
-    dashboard_password: str = Field(min_length=8, max_length=512)
-    dvr_password: str = Field(min_length=1, max_length=512)
+Region = Literal["cn", "de", "i2", "in", "ru", "sg", "tw", "us"]
+Identifier = Annotated[str, Field(pattern=r"^[0-9]{1,24}$")]
+
+
+class XiaomiAccount(Form):
+    account_id: Identifier
+
+
+class XiaomiRegion(XiaomiAccount):
+    region: Region
+
+
+class XiaomiDevice(XiaomiRegion):
+    did: Identifier
+    model: str = Field(pattern=r"^[a-z0-9_-]+\.(camera|cateye|feeder)\.[a-z0-9_-]+$", max_length=96)
+    name: Label
+
+
+class XiaomiCamera(XiaomiDevice):
+    lan_ip: str
+    subtype: Literal["auto", "hd", "sd"] = "auto"
+    transport: Literal["tcp", "udp"] = "tcp"
+
+    @field_validator("lan_ip")
+    @classmethod
+    def private_ip(cls, value):
+        address = DVRBody.lan_address(value)
+        if not address.startswith(("10.", "192.168.")) and not (
+            address.startswith("172.") and 16 <= int(address.split(".")[1]) <= 31
+        ):
+            raise ValueError("Enter a private camera IPv4 address")
+        return address
+
+
+class XiaomiLogin(Form):
+    username: Label
+    password: str = Field(min_length=1, max_length=512, repr=False)
+    region: Region
+
+
+class XiaomiChallenge(Form):
+    challenge: str = Field(pattern=r"^[0-9a-f]{32}$")
+    code: str = Field(pattern=r"^[a-zA-Z0-9]{1,24}$", repr=False)
+
+
+class XiaomiRemove(Form):
+    camera_id: RowID
+
+
+class SetupSession(Form):
+    dashboard_password: str = Field(min_length=8, max_length=512, repr=False)
+
+
+class SetupBody(DVRBody, SetupSession):
+    dvr_host: str = ""
+    xiaomi: list[XiaomiCamera] = Field(default_factory=list, max_length=64)
+
+    @model_validator(mode="after")
+    def check_sources(self):
+        if self.dvr_host:
+            if not self.dvr_username.strip() or not self.dvr_password:
+                raise ValueError("Enter the device login")
+        elif not self.xiaomi or self.dvr_username or self.dvr_password:
+            raise ValueError("Select a video source")
+        if len({c.did for c in self.xiaomi}) != len(self.xiaomi):
+            raise ValueError("Duplicate device")
+        return self
 
 
 Username = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}$")]

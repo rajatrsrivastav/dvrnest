@@ -22,12 +22,12 @@ def allowed(conn: HTTPConnection) -> bool:
     if remote(conn):
         if not host.endswith(".ts.net") or host != os.getenv("CCTV_TAILSCALE_HOST", "").lower():
             return False
-        if conn.url.path == "/api/setup":
+        if conn.url.path.startswith(("/api/setup", "/api/xiaomi")):
             return False
         scheme = "https"
     else:
         scheme = "http"
-        if conn.url.path == "/api/setup" and any(k in conn.headers for k in (
+        if conn.url.path.startswith(("/api/setup", "/api/xiaomi")) and any(k in conn.headers for k in (
             "forwarded", "x-forwarded-for", "x-forwarded-host", "tailscale-user-login"
         )):
             return False

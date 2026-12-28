@@ -15,7 +15,13 @@ The DVR receives video and handles its own recording according to its existing c
 | Off-site host over a private routed network | DVR, cameras and a router or gateway able to provide the private route | An always-on computer elsewhere processes the streams. Every analyzed feed crosses the uplink. A WAN or tunnel failure interrupts analysis. |
 | DVR alone | DVR and cameras | The recorder can keep recording independently. No DVRNest sightings, rules, clips or notifications run. |
 
-A static website or short-lived function cannot run this service. A remote VM would need a persistent disk, native media tools, enough inference capacity and private connectivity to the site. The current app manages one recorder per installation. Changing the recorder address is a replacement operation. Review channel names, rules and filters after any remapping.
+A static website or short-lived function cannot run this service. A remote VM would need a persistent disk, native media tools, enough inference capacity and private connectivity to the site. The app manages one optional recorder and independently paired Xiaomi cameras per installation. Changing the recorder address is a replacement operation. Review channel names, rules and filters after any remapping.
+
+### Xiaomi inputs
+
+Each enabled Xiaomi device has one named go2rtc stream, shared by the detector, local recorder and browser viewers. The same stream offers an H.264 transcode for clients that cannot decode HEVC. Quality and transport are set per device. The database assigns stable channels starting at 1000000 and uses the same camera IDs for zones, rules and evidence as DVR channels. DVR discovery never changes these rows. Recorder archive requests only accept DVR cameras.
+
+Pairing uses an isolated go2rtc 1.11 process with authenticated loopback HTTP. The setup session expires after 30 minutes and a verification challenge after five. The first config path is a private FIFO that captures the provider's token update in memory. Relay configuration arrives on stdin. The host saves paired tokens in Keychain on a default Mac installation or the encrypted secret backend for Linux and custom data directories. Account IDs, regions and device connection metadata are stored in SQLite. Passwords and verification codes are transient.
 
 ### Recommended layout
 
@@ -25,6 +31,8 @@ flowchart TD
     D --> A[Recorder archive]
     A -->|Optional short playback| H
     D -->|Live RTSP over LAN| H[DVRNest host]
+    X[Xiaomi cameras] -->|LAN video| H
+    H -->|Account and connection setup| M[Xiaomi cloud]
     H --> S[Local history and clips]
     H --> B[Local browser]
     H -->|Optional| P[Private HTTPS proxy]
@@ -87,6 +95,7 @@ flowchart TD
 | `/api/bootstrap`, `/api/setup`, `/api/login` | Determine initial state, perform local-only setup and start a dashboard session |
 | `/api/status`, `/api/cameras`, `/api/ws` | Report camera health, detector throughput, tracks and live updates |
 | `/api/webrtc/{channel}`, `/api/mse/{channel}` | Negotiate local WebRTC or stream MSE media. HD requests use the main profile. |
+| `/api/setup/session`, `/api/xiaomi/*` | Pair, discover and test locally during setup or as a local administrator. Saved camera changes require an administrator session. |
 | `/api/settings`, `/api/arm`, `/api/dvr` | Update operator settings, arming and recorder connection |
 | `/api/zones`, `/api/lines` | Save rule geometry and thresholds |
 | `/api/sightings`, `/api/alerts`, `/api/media/{kind}/{record_id}` | Search stored records and retrieve their authorized media |

@@ -8,7 +8,7 @@ from urllib.parse import quote, unquote
 
 _USERINFO = re.compile(r"(rtsp[s]?://)([^/@\s]+)@", re.IGNORECASE)
 _PASSWORD_KEYS = re.compile(
-    r"(password|passwd|pwd|secret|token|authorization)\s*[:=]\s*\S+",
+    r"(password|passwd|pwd|secret|token|authorization|otp|verify|captcha)\s*[:=]\s*\S+",
     re.IGNORECASE,
 )
 
@@ -16,6 +16,7 @@ _PASSWORD_KEYS = re.compile(
 def redact(text: str, extra_secrets: list[str] | None = None) -> str:
     if not text:
         return text
+    text = re.sub(r"xiaomi://\S+", "[Xiaomi camera]", text, flags=re.I)
     redacted = _USERINFO.sub(r"\1***@", text)
     redacted = _PASSWORD_KEYS.sub(lambda m: m.group(0).split(m.group(1))[0] + m.group(1) + "=***", redacted)
     for secret in extra_secrets or []:

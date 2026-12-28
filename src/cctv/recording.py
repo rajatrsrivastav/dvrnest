@@ -254,6 +254,7 @@ class _Writer:
     def __init__(self, camera_id: int, mode: str, url: str):
         self.camera_id = camera_id
         self.mode = mode
+        self.retry_floor = 1
         self.manifest = _input(url)
         self.stop = threading.Event()
         self.proc = None
@@ -263,7 +264,7 @@ class _Writer:
         self.thread = threading.Thread(target=self._run, daemon=True, name=f"record-{camera_id}")
 
     def _run(self) -> None:
-        delay = 1
+        delay = self.retry_floor
         while not self.stop.is_set():
             self.state = "starting"
             self.last_progress = time.monotonic()
@@ -273,7 +274,7 @@ class _Writer:
                 # The media diagnostics can include the relay's private path.
                 log.warning("Local recording interrupted (%s)", type(exc).__name__)
             if self.state != "starting":
-                delay = 1
+                delay = self.retry_floor
             self.state = "retrying"
             self.stop.wait(delay)
             delay = min(30, delay * 2)
@@ -405,17 +406,21 @@ class Recorder:
             if not self._relay.auth_failed and shutil.disk_usage(data_dir()).free > settings.reserve_gb * _GIB:
                 for cam in db.list_cameras():
                     mode = settings.modes.get(str(cam["id"]), "off")
+                    if getattr(self._relay, "proc", None) and not self._relay.has_stream(cam["channel"]):
+                        continue
                     if cam["enabled"] and mode != "off":
-                        wanted[cam["id"]] = (mode, cam["channel"])
+                        wanted[cam["id"]] = (mode, cam["channel"], cam["source_type"])
             # RTSP read timeouts do not cover a stream with no keyframes.
             # Bound the lifetime of a stalled/incomplete segment as well.
             removed = [cid for cid, writer in self._writers.items()
                        if cid not in wanted or wanted[cid][0] != writer.mode
                        or time.monotonic() - writer.last_progress > 2 * _SEGMENT_SECONDS[writer.mode] + 30]
             _stop([self._writers.pop(cid) for cid in removed])
-            for cid, (mode, channel) in wanted.items():
+            for cid, (mode, channel, source) in wanted.items():
                 if cid not in self._writers:
                     writer = _Writer(cid, mode, self._relay.local_url(channel))
+                    if source == "xiaomi":
+                        writer.retry_floor = 5
                     writer.thread.start()
                     self._writers[cid] = writer
 

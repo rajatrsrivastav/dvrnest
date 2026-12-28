@@ -13,11 +13,13 @@ export function cameraNotice() {
     if (status.auth_failed) return "DVR login rejected. Automatic retries are paused. " +
       (status.role === "admin" ? "Check the device login in Settings." : "Contact your administrator.");
     if (status.stream_error) return status.role === "admin" ? status.stream_error
-      : "Video paused. Contact your administrator.";
+      : "Some video is unavailable. Contact your administrator.";
     if (!offline) return "";
     offlineSince ??= now;
     return now - offlineSince >= 10000
-      ? "All cameras are offline. Check that the dashboard computer is on the same network as the DVR and that the DVR is powered on."
+      ? enabled.some(c => c.source_type === "xiaomi")
+        ? "All cameras are offline. Check the local network and test Xiaomi streams in Settings."
+        : "All cameras are offline. Check that the dashboard computer is on the same network as the DVR and that the DVR is powered on."
       : "";
   };
 }
@@ -73,7 +75,7 @@ export const post = (path, value = {}) => api(path, {
 export function onSubmit(form, action, pending = "") {
   form.onsubmit = async event => {
     event.preventDefault();
-    const button = form.querySelector('[type="submit"]');
+    const button = form.querySelector('[type="submit"]') || $("finish");
     if (button.disabled) return;
     const status = form.querySelector("output");
     button.disabled = true;

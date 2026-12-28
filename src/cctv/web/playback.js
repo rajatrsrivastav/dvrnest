@@ -315,6 +315,10 @@ export function playback(page, status, jump) {
 }
 
 function archivePanel(container, status, camera, at, play) {
+  if (status.cameras.find(c => c.id === camera)?.source_type === "xiaomi") {
+    container.replaceChildren();
+    return;
+  }
   let state = status.auth_failed ? "blocked" : status.archive?.state || status.archive || "unknown";
   let url, request;
   function cancel() {

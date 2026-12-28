@@ -1,5 +1,6 @@
 import { $, html, render, api, post, onSubmit, toast, types } from "./ui.js";
 
+import { xiaomi } from "./xiaomi.js";
 import { accounts, recording } from "./admin.js";
 
 export function dvrFields(s, requireLogin = false) {
@@ -34,11 +35,18 @@ export async function recorderLogin(page, connected, skip) {
   $("skip-dvr").onclick = skip;
 }
 
-export function connectDvr(form, initial, connected) {
+export function connectDvr(form, initial, connected, devices) {
   onSubmit(form, async (form, data) => {
     const fields = Object.fromEntries(data);
-    fields.dvr_host = fields.dvr_host.trim();
-    fields.dvr_rtsp_port = Number(fields.dvr_rtsp_port);
+    const selected = devices?.();
+    if (selected) {
+      if (!selected.length) throw new Error("Add a Xiaomi camera before finishing setup.");
+      fields.xiaomi = selected;
+    }
+    if (fields.dvr_host !== undefined) {
+      fields.dvr_host = fields.dvr_host.trim();
+      fields.dvr_rtsp_port = Number(fields.dvr_rtsp_port);
+    }
     if (fields.dvr_username && !fields.dvr_username.trim()) {
       throw new Error("Enter a valid DVR username.");
     }
@@ -67,7 +75,7 @@ export function connectDvr(form, initial, connected) {
       throw error;
     }
     if (form.isConnected) await connected(result);
-  }, "Checking the DVR and looking for cameras…");
+  }, initial ? "Checking the DVR and looking for cameras…" : "Connecting cameras…");
 }
 
 function addWindow(window = { start: "22:00", end: "06:00" }) {
@@ -102,9 +110,11 @@ export async function settings(page, connected, refresh, status) {
     <div class="row panes">
       <button aria-pressed="true" data-pane="monitoring">Monitoring</button>
       <button aria-pressed="false" data-pane="recording">Recording</button>
+      <button aria-pressed="false" data-pane="mi">Xiaomi Cameras</button>
       <button aria-pressed="false" data-pane="accounts">Accounts</button>
     </div>
     <div id="recording" hidden></div>
+    <section id="mi" class="panel stack mi" hidden></section>
     <div id="accounts" hidden></div>
     <div class="columns" id="monitoring">
       <form method="post" class="stack" id="settings">
@@ -167,9 +177,9 @@ export async function settings(page, connected, refresh, status) {
       <form method="post" class="panel stack" id="dvr" autocomplete="off">
         <h2>DVR connection</h2>
         <p>A rescan pauses video. After a rejection, confirm both device credentials before reconnecting.</p>
-        <p>Changing the DVR address or port turns local recording off. Review the Recording tab after connecting.</p>
-        ${!status.auth_failed ? html`<p data-retry>To retry the saved login, leave both login fields blank and choose Save DVR and rescan.</p>` : ""}
-        ${dvrFields(s, status.auth_failed)}
+        <p>Changing the DVR address or port turns off local recording for DVR channels. Review the Recording tab after connecting.</p>
+        ${s.dvr_host && !status.auth_failed ? html`<p data-retry>To retry the saved login, leave both login fields blank and choose Save DVR and rescan.</p>` : ""}
+        ${dvrFields(s, status.auth_failed || !s.dvr_host)}
         <p>Password storage · ${s.password_backend === "none" ? "Unavailable" : s.password_backend}</p>
         <output role="status"></output>
         <button type="submit">Save DVR and rescan</button>
@@ -183,6 +193,10 @@ export async function settings(page, connected, refresh, status) {
     }
     if (tab.dataset.pane === "recording" && !$("recording").childElementCount) {
       recording($("recording"), s, status, refresh);
+    }
+    if (tab.dataset.pane === "mi" && !$("mi").childElementCount) {
+      if (location.hostname.endsWith(".ts.net")) $("mi").textContent = "Manage Xiaomi cameras on the dashboard computer.";
+      else xiaomi($("mi"), null, s.xiaomi_accounts, cameras, refresh);
     }
     if (tab.dataset.pane === "accounts") {
       const pane = $("accounts");

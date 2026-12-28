@@ -45,19 +45,21 @@ def _macos() -> bool:
     return sys.platform == "darwin" and not os.environ.get("CCTV_DATA")
 
 
-def _keychain(value: str | None = None, *, delete: bool = False) -> str | None:
+def _keychain(value: str | None = None, *, delete: bool = False, account: bytes = _ACCOUNT) -> str | None:
     """Use native Security.framework for compatibility with existing Keychain items."""
     security = ct.CDLL("/System/Library/Frameworks/Security.framework/Security")
     cf = ct.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
     length, data, item = ct.c_uint32(), ct.c_void_p(), ct.c_void_p()
-    key = (None, len(_SERVICE), _SERVICE, len(_ACCOUNT), _ACCOUNT)
+    key = (None, len(_SERVICE), _SERVICE, len(account), account)
     status = security.SecKeychainFindGenericPassword(
         *key, ct.byref(length), ct.byref(data), ct.byref(item)
     )
     try:
         if delete:
             if status == 0:
-                security.SecKeychainItemDelete(item)
+                status = security.SecKeychainItemDelete(item)
+            if status not in (0, -25300):
+                raise RuntimeError("Keychain deletion failed")
             return None
         if value is None:
             if status == 0:
@@ -133,3 +135,27 @@ def save_notification_secrets(values: dict[str, str]) -> None:
             if name in values:
                 secrets[name] = values[name]
         _atomic(data_dir() / "notifications.enc", _cipher().encrypt(json.dumps(secrets).encode()))
+
+
+def xiaomi_token(uid: str, value: str | None = None, *, delete=False) -> str | None:
+    """One Keychain item per UID, with the existing encrypted backend elsewhere."""
+    if not uid.isascii() or not uid.isdigit():
+        raise ValueError("Invalid account")
+    with _LOCK:
+        if _macos():
+            result = _keychain(value, delete=delete, account=f"xiaomi-{uid}".encode())
+            if value and not result:
+                raise RuntimeError("Keychain unavailable")
+            return result
+        path = data_dir() / f"xiaomi-{uid}.enc"
+        if delete:
+            path.unlink(missing_ok=True)
+            return None
+        if value:
+            _atomic(path, _cipher().encrypt(value.encode()))
+        if path.exists():
+            try:
+                return _cipher().decrypt(path.read_bytes()).decode()
+            except InvalidToken:
+                return None
+        return None

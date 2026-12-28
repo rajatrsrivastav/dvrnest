@@ -281,3 +281,11 @@ td { border-top: 1px solid var(--border); }
 
 .gate.recovery { min-height: 0; padding: 8px 0; background: none; }
 #reconnect { margin: 4px 0 4px 8px; color: var(--warn); }
+
+.gate .access { width: min(440px, 100%); min-width: 0; }
+.gate .access form { width: 100%; }
+.gate fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+.mi { max-width: 620px; overflow-wrap: anywhere; }
+.gate .mi form { padding: 0; box-shadow: none; }
+.mi img { max-width: 100%; }
+.mi .pair { grid-template-columns: 1fr 1fr; }
