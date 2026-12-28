@@ -223,3 +223,39 @@ assert.equal(requests.length, 1);
 """,
     )
     assert result.returncode == 0, result.stderr[-1500:]
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="Node required")
+def test_xiaomi_failed_challenge_returns_to_sign_in(tmp_path):
+    shutil.copytree(WEB, tmp_path / "web")
+    (tmp_path / "package.json").write_text('{"type":"module"}')
+    result = subprocess.run(
+        ["node", "--input-type=module"], cwd=tmp_path, capture_output=True, text=True, timeout=10,
+        input=r"""
+import assert from "node:assert/strict";
+import {xiaomi} from "./web/xiaomi.js";
+const out = {classList:{add(){}, remove(){}}}, button = {};
+const form = {reset(){}, querySelector:s=>s==="output"?out:button};
+// Re-render replaces the form. The old submit handler clears only its detached output.
+const replacement = {classList:{add(){}}};
+const root = {querySelector:s=>s==="[data-login]"?form:replacement,querySelectorAll:()=>[]};
+let fields = {username:" example ",password:"synthetic",region:"sg"};
+globalThis.FormData = class { constructor(){return Object.entries(fields)} };
+globalThis.fetch = async (_,options) => {
+  const data = JSON.parse(options.body);
+  if (data.password) return {ok:true,json:async()=>({challenge:"id",captcha:"synthetic"})};
+  assert.deepEqual(data,{challenge:"id",code:"aBc2"});
+  return {ok:false,status:400,json:async()=>({detail:"Session ended"})};
+};
+xiaomi(root,null);
+const submit = () => form.onsubmit({preventDefault(){}});
+await submit();
+assert.match(root.innerHTML,/Image code/);
+fields = {code:" aBc2 "};
+await submit();
+assert.doesNotMatch(root.innerHTML,/Image code|synthetic/);
+assert.match(root.innerHTML,/Sign in to Xiaomi/);
+assert.match(root.innerHTML,/selected>sg/);
+assert.equal(replacement.textContent,"Session ended");
+""")
+    assert result.returncode == 0, result.stderr[-1200:]

@@ -229,3 +229,22 @@ def test_stream_probe_shared_synthetic_video(monkeypatch, data_dir):
             assert fixture.sessions == 1
         finally:
             relay.stop()
+
+
+@pytest.mark.parametrize("reason,expected", [
+    ('xiaomi: {"description":"Invalid username or password"}', "account login"),
+    ('xiaomi: {"desc":"captcha expired"}', "image code"),
+    ('xiaomi: {"message":"too many requests"}', "limiting attempts"),
+    ("xiaomi: unsupported verify flag: 99", "unsupported"),
+    ("network timeout", "reach Xiaomi"),
+    ("unknown reply", "cause is unclear"),
+])
+def test_pairing_failure_safe_diagnostics(reason, expected, caplog):
+    marker = secrets.token_hex()
+    if reason.endswith("}"):
+        reason = reason[:-1] + ',"token":"' + marker + '"}'
+    else:
+        reason += marker
+    error = xiaomi._login_error(httpx.Response(500, text=reason), "captcha")
+    assert expected in error.detail
+    assert marker not in error.detail + caplog.text

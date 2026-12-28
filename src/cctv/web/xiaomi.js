@@ -6,7 +6,7 @@ const options = (values, current) => values.map(value => value === current
 
 export function xiaomi(root, setup, accounts = {}, cameras = [], refresh) {
   const selected = new Map(), found = new Map();
-  let challenge, started = false;
+  let challenge, started = false, region = "in", username = "";
   const stored = () => cameras.filter(c => c.source_type === "xiaomi" && c.enabled);
   const message = text => { root.querySelector("[data-message]").textContent = text; };
   async function reload() {
@@ -40,13 +40,15 @@ export function xiaomi(root, setup, accounts = {}, cameras = [], refresh) {
         </form>`)}
       <form method="post" class="stack" data-login autocomplete="off">
         ${challenge ? html`
+          <small>${challenge.captcha ? "Xiaomi requests this image check to confirm a person is signing in. Enter the letters and numbers as shown." : "Enter the code Xiaomi sent you."}</small>
           ${challenge.captcha ? html`<img alt="Xiaomi verification" src="data:image/jpeg;base64,${challenge.captcha}">` : ""}
           <label>${challenge.captcha ? "Image code" : challenge.verify + " code"}
-            <input name="code" required maxlength="24" autocomplete="one-time-code"></label>
+            <input name="code" required maxlength="24" autocapitalize="none" autocorrect="off" spellcheck="false"
+              autocomplete="${challenge.captcha ? "off" : "one-time-code"}"></label>
           <button type="button" data-cancel>Restart sign-in</button>` : html`
-          <label>Xiaomi email, phone or ID<input name="username" required maxlength="100" autocapitalize="none"></label>
+          <label>Xiaomi email, phone or ID<input name="username" value="${username}" required maxlength="100" autocapitalize="none"></label>
           <label>Xiaomi password<input name="password" type="password" autocomplete="off" required maxlength="512"></label>
-          <label>Mi Home region<select name="region">${options(regions,"in")}</select></label>`}
+          <label>Mi Home region<select name="region">${options(regions,region)}</select></label>`}
         <output role="status"></output>
         <button type="submit">${challenge ? "Verify" : "Sign in to Xiaomi"}</button>
       </form>
@@ -88,10 +90,34 @@ export function xiaomi(root, setup, accounts = {}, cameras = [], refresh) {
       }
       const fields = Object.fromEntries(data);
       form.reset();
-      if (challenge) fields.challenge = challenge.challenge;
-      const result = await post("xiaomi/login", fields);
+      if (challenge) {
+        fields.challenge = challenge.challenge;
+        fields.code = fields.code.trim();
+      } else {
+        region = fields.region;
+        username = fields.username = fields.username.trim();
+      }
+      let result;
+      try {
+        result = await post("xiaomi/login", fields);
+      } catch (err) {
+        // A terminal error closes the private pairing process. Its image cannot be reused.
+        if (!challenge || err.status === 422 || err.message.includes("operation is already")) throw err;
+        challenge = null;
+        draw();
+        const out = root.querySelector("[data-login] output");
+        out.classList.add("error");
+        out.textContent = err.message;
+        return;
+      }
+      const repeated = challenge?.captcha && result.captcha;
       challenge = result.challenge ? result : null;
-      if (challenge) return draw();
+      if (challenge) {
+        draw();
+        if (repeated) message("Xiaomi requested another image check. Use the current image.");
+        return;
+      }
+      username = "";
       accounts[result.account_id] = result.region;
       draw();
       message("Finding cameras…");

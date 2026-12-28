@@ -17,6 +17,33 @@ from cctv.forms import XiaomiAccount, XiaomiCamera, XiaomiDevice
 from cctv.go2rtc import Go2rtc, empty_pipe
 
 
+def _login_error(response, step):
+    """Classify known failures without exposing provider text, cookies or URLs."""
+    raw = response.text.strip().lower()
+    if response.status_code == 429:
+        return HTTPException(429, "Xiaomi is limiting attempts. Wait before signing in again.")
+    if raw.startswith("xiaomi: unsupported verify flag"):
+        return HTTPException(400, "This Xiaomi verification method is unsupported. Check account security in Mi Home.")
+    if raw.startswith("xiaomi: missing ") or raw.startswith("open /") or raw.startswith("write /"):
+        return HTTPException(502, "The relay could not complete Xiaomi pairing. Check the local go2rtc installation.")
+    if any(part in raw for part in ("timeout", "no such host", "connection refused", "tls handshake")):
+        return HTTPException(502, "The relay could not reach Xiaomi. Check this computer’s internet connection.")
+    try:
+        payload = json.loads(raw.removeprefix("xiaomi: ").removeprefix("&&&start&&&"))
+    except ValueError:
+        payload = {}
+    if isinstance(payload, dict):
+        reason = " ".join(str(payload.get(k, "")) for k in ("description", "desc", "message"))
+        if "too many" in reason or "too frequent" in reason:
+            return HTTPException(429, "Xiaomi is limiting attempts. Wait before signing in again.")
+        if "invalid username or password" in reason or "incorrect password" in reason:
+            return HTTPException(400, "Xiaomi rejected the account login. Check the account and password in Mi Home.")
+        if "captcha" in reason and ("invalid" in reason or "expired" in reason):
+            return HTTPException(400, "Xiaomi rejected or expired the image code. Sign in for a new image.")
+    stage = {"captcha": " after the image code", "verify": " after the verification code"}.get(step, "")
+    return HTTPException(400, f"Xiaomi sign-in stopped{stage}. The cause is unclear. Sign in again.")
+
+
 class Pairing:
     """One isolated relay per challenge. go2rtc's auth state is process-global.
 
@@ -73,7 +100,13 @@ class Pairing:
         response = httpx.post(self.relay.api_base + "/api/xiaomi", headers=self.relay.headers,
                               data=fields, timeout=35, trust_env=False)
         if response.status_code == 401:
-            data = response.json()
+            try:
+                data = response.json()
+            except ValueError:
+                raise _login_error(response, self.step) from None
+            if not isinstance(data, dict):
+                raise _login_error(response, self.step)
+            self.challenge = secrets.token_hex(16)
             if data.get("captcha"):
                 image = base64.b64decode(data["captcha"], validate=True)
                 if len(image) > 512000 or not image.startswith((b"\xff\xd8", b"\x89PNG", b"GIF8")):
@@ -84,7 +117,7 @@ class Pairing:
                 self.step = "verify"
                 return {"challenge": self.challenge, "verify": "SMS" if data.get("verify_phone") else "email"}
         if not response.is_success:
-            raise HTTPException(400, "Xiaomi sign-in failed. Check your login or verification code and start again.")
+            raise _login_error(response, self.step)
         self.worker.join(2)
         ((uid, token),) = yaml.safe_load(bytes(self.patch))["xiaomi"].items()
         if not isinstance(token, str) or not token or len(token) > 8192:
