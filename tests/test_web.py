@@ -173,7 +173,7 @@ def test_saved_login_retry_is_explicit_and_stops_after_rejection(tmp_path):
         ["node", "--input-type=module"], cwd=tmp_path, capture_output=True, text=True, timeout=10,
         input=r"""
 import assert from "node:assert/strict";
-import {settings} from "./web/settings.js";
+import {settings, recorderLogin} from "./web/settings.js";
 const initial = {dvr_host:"127.0.0.1", dvr_rtsp_port:554, password_backend:"none", dvr_password_set:false};
 const requests = [];
 globalThis.fetch = async (path, options) => {
@@ -184,7 +184,7 @@ globalThis.fetch = async (path, options) => {
 };
 const button = {}, output = {classList:{add(){}, remove(){}}};
 const form = {
-  elements:{dvr_password:{}},
+  elements:{dvr_username:{}, dvr_password:{}},
   querySelector: selector => selector === "output" ? output : selector === "[data-retry]" ? null : button,
 };
 const page = {isConnected:true,querySelectorAll:()=>[]};
@@ -204,9 +204,21 @@ fields.dvr_rtsp_port = "554";
 await submit();
 assert.deepEqual(requests, [["/api/dvr",{...fields,dvr_rtsp_port:554}]]);
 assert.equal(form.elements.dvr_password.required, true);
+assert.equal(form.elements.dvr_username.required, true);
 await settings(page, null, null, {auth_failed:true});
 assert.match(page.innerHTML, /name="dvr_password"[^>]*required/);
 assert.doesNotMatch(page.innerHTML, /retry the saved login/);
+assert.equal(requests.length, 1);
+nodes["recorder-login"] = form;
+nodes["skip-dvr"] = {};
+let skipped = false;
+await recorderLogin(page, null, () => { skipped = true; });
+assert.match(page.innerHTML, /Reconnect your DVR/);
+assert.match(page.innerHTML, /name="dvr_username"[^>]*required/);
+assert.match(page.innerHTML, /name="dvr_password"[^>]*required/);
+assert.match(page.innerHTML, /name="dvr_host" value="127.0.0.1"/);
+nodes["skip-dvr"].onclick();
+assert.ok(skipped);
 assert.equal(requests.length, 1);
 """,
     )

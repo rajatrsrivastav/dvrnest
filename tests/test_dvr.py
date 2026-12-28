@@ -288,3 +288,21 @@ def test_digest_recorder_interleaved_video():
     assert mux.stdout.startswith(b"G")
     subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-i", "pipe:0", "-f", "null", "-"],
                    input=mux.stdout, check=True, capture_output=True, timeout=10)
+
+
+def test_reconnect_checks_only_configured_channels(monkeypatch):
+    calls = []
+    monkeypatch.setattr(dvr, "PROBE_GAP_SECONDS", 0)
+
+    def probe(*args, channel, **kwargs):
+        calls.append(channel)
+        return dvr.ProbeResult(channel == 1, channel == 7, {1: 200, 5: 404, 7: 403}[channel], "")
+
+    monkeypatch.setattr(dvr, "probe_rtsp", probe)
+    result = dvr.discover_channels("localhost", "test", secrets.token_hex(), known_channels=[1, 5])
+    assert calls == [1, 5] and result["ok"] and result["channels"] == [1, 5]
+    assert "1 of 2" in result["warning"]
+    calls.clear()
+    result = dvr.discover_channels("localhost", "test", secrets.token_hex(), known_channels=[1, 7, 8])
+    assert calls == [1, 7] and result["auth_failed"] and not result["ok"]
+    assert "Channel 7" in result["error"] and "permissions" in result["error"]

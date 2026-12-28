@@ -22,7 +22,7 @@ LOCAL = ("127.0.0.1", 1234)
 
 @pytest.fixture
 def client(data_dir, monkeypatch):
-    monkeypatch.setattr(server, "_start_runtime", lambda: None)
+    monkeypatch.setattr(server, "_start_runtime", lambda *args: None)
     monkeypatch.setattr(server, "_stream_error", None)
     monkeypatch.setattr(server, "discover_channels", Mock(return_value={
         "channels": [1, 2], "ok": True, "auth_failed": False,

@@ -1,7 +1,7 @@
 import { $, html, render, api, post, onSubmit, toast, cameraNotice } from "./ui.js";
 import { socketURL } from "./player.js";
 import { live } from "./live.js";
-import { dvrFields, connectDvr, settings } from "./settings.js";
+import { dvrFields, connectDvr, recorderLogin, settings } from "./settings.js";
 import { activity } from "./activity.js";
 import { playback } from "./playback.js";
 import { health } from "./health.js";
@@ -27,8 +27,9 @@ function gate(setup, host) {
         <label>Dashboard password<input type="password" name="dashboard_password" autocomplete="new-password" required minlength="8" placeholder="At least 8 characters"></label>
         <hr>
         ${dvrFields({ dvr_host: host }, true)}` : html`
-        <h1>Sign in</h1>
-        <label>Username<input type="text" name="username" autocomplete="username" placeholder="admin" autocapitalize="none" maxlength="32" spellcheck="false"></label>
+        <h1>Sign in to DVRNest</h1>
+        <p>Use your dashboard account. If the recorder rejected its login, an administrator can reconnect after signing in.</p>
+        <label>Dashboard username<input type="text" name="username" autocomplete="username" placeholder="admin" autocapitalize="none" maxlength="32" spellcheck="false"></label>
         <label>Dashboard password<input type="password" name="password" autocomplete="current-password" required></label>`}
       <output role="status"></output>
       <button class="primary" type="submit">${setup ? "Detect cameras" : "Open dashboard"}</button>
@@ -64,7 +65,10 @@ async function dashboard(result) {
     <div class="bar">
       <span id="connection" role="status" class="warn">Connecting…</span><span id="resources"></span>
     </div>
-    <div class="banner" id="warning" role="alert" hidden></div>
+    <div class="banner" id="warning" role="alert" hidden>
+      <span id="warning-text"></span>
+      ${admin ? html`<button id="reconnect" hidden>Enter DVR login</button>` : ""}
+    </div>
     <main id="page"></main>
     <div id="notice" role="status"></div>`);
 
@@ -87,7 +91,8 @@ async function dashboard(result) {
     ].join("  ·  ");
     const alerts = [notice(next), next.model_error,
       next.recording?.low_disk ? "Low disk space. Local recording is paused." : ""];
-    $("warning").textContent = alerts.filter(Boolean).join(" ");
+    if (admin) $("reconnect").hidden = !next.auth_failed || !!$("recorder-login");
+    $("warning-text").textContent = alerts.filter(Boolean).join(" ");
     $("warning").hidden = !alerts.some(Boolean);
     viewer?.update?.(next);
   }
@@ -136,6 +141,14 @@ async function dashboard(result) {
     clearTimeout(reconnect);
     socket?.close();
   };
+  async function connected(result) {
+    await refresh();
+    if (closed) return;
+    navigate("Live");
+    if (!status.auth_failed && !status.stream_error) {
+      toast(result.warning || "Found " + result.channels.length + " camera(s). Starting video…");
+    }
+  }
   function navigate(view, selected = null) {
     if (closed) return;
     viewer?.close?.();
@@ -145,19 +158,22 @@ async function dashboard(result) {
     $("page").replaceChildren(page);
     window.scrollTo(0, 0);
     page.textContent = "Loading…";
-    const failed = err => { page.textContent = err.message; };
+    if (admin) $("reconnect").hidden = !status.auth_failed || view === "DVR login";
+    const failed = err => {
+      if (!page.isConnected) return;
+      page.textContent = err.message;
+      if (admin && status.auth_failed) $("reconnect").hidden = false;
+    };
+    if (admin && view === "DVR login") recorderLogin(page, connected, () => navigate("Live")).catch(failed);
     if (view === "Live") viewer = live(page, status, selected, id => navigate("Live", id), login);
     if (view === "Sightings" || view === "Alerts") {
       viewer = activity(page, status, view === "Alerts", (camera, time) => navigate("Playback", { camera, time }));
     }
     if (view === "Playback") viewer = playback(page, status, selected);
     if (view === "Health") viewer = health(page, status);
-    if (admin && view === "Settings") settings(page, async result => {
-      await refresh();
-      navigate("Live");
-      toast(result.warning || "Connected to " + result.channels.length + " camera(s)");
-    }, refresh, status).catch(failed);
+    if (admin && view === "Settings") settings(page, connected, refresh, status).catch(failed);
   }
+  if (admin) $("reconnect").onclick = () => navigate("DVR login");
   document.querySelectorAll("nav button").forEach(b => { b.onclick = () => navigate(b.textContent); });
   $("logout").onclick = async () => {
     try { await post("logout"); if (!closed) login(); }
@@ -175,7 +191,7 @@ async function dashboard(result) {
     finally { button.disabled = false; }
   };
   update(initial);
-  navigate("Live");
+  navigate(admin && initial.auth_failed ? "DVR login" : "Live");
   connect();
   if (result?.warning) toast(result.warning);
   polling = setInterval(refresh, 5000);

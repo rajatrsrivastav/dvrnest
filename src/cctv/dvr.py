@@ -159,18 +159,28 @@ def probe_rtsp(
 def discover_channels(
     host: str, username: str, password: str, port: int = DEFAULT_RTSP_PORT,
     subtype: int = 1, max_channels: int | None = None,
+    known_channels: list[int] | None = None,
 ) -> dict:
     """Stop on the first rejection, even if some channels already worked."""
     limit = _channel_limit() if max_channels is None else min(64, max_channels)
     found: list[int] = []
     empty_run = 0
-    for channel in range(1, limit + 1):
-        if channel > 1:
+    channels = known_channels if known_channels is not None else range(1, limit + 1)
+    for index, channel in enumerate(channels):
+        if index:
             time.sleep(PROBE_GAP_SECONDS)
         result = probe_rtsp(host, port, username, password, channel=channel, subtype=subtype)
-        if result.auth_failed or result.status == 0:
-            return {"ok": False, "auth_failed": result.auth_failed,
-                    "channels": found, "error": result.detail}
+        if result.auth_failed:
+            detail = (f"Channel {channel} refused live access after {len(found)} working channel(s). "
+                      "Check this channel’s live-view permissions. Automatic retries are paused."
+                      if found else f"Channel {channel}. {result.detail}")
+            return {"ok": False, "auth_failed": True, "channels": found, "error": detail}
+        if result.status == 0:
+            return {"ok": False, "auth_failed": False, "channels": found, "error": result.detail}
+        if known_channels is not None:
+            if result.ok:
+                found.append(channel)
+            continue
         if result.status not in {200, 404}:
             return {"ok": bool(found), "auth_failed": False, "channels": found,
                     "warning": result.detail if found else None, "error": None if found else result.detail}
@@ -181,5 +191,10 @@ def discover_channels(
             empty_run += 1
             if empty_run >= EMPTY_STOP and (found or channel >= 4):
                 break
+    if known_channels and found:
+        # An offline camera should keep its rules and reconnect when available.
+        return {"ok": True, "auth_failed": False, "channels": known_channels,
+                "warning": None if found == known_channels else
+                f"Video confirmed on {len(found)} of {len(known_channels)} configured channels."}
     return {"ok": bool(found), "auth_failed": False, "channels": found,
             "error": None if found else "No channels returned video. Check that the DVR sub-stream is enabled."}

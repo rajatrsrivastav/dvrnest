@@ -2,18 +2,36 @@ import { $, html, render, api, post, onSubmit, toast, types } from "./ui.js";
 
 import { accounts, recording } from "./admin.js";
 
-export function dvrFields(s, setup = false, requirePassword = setup) {
+export function dvrFields(s, requireLogin = false) {
   return html`
     <div class="pair address">
       <label>DVR IPv4 address<input name="dvr_host" value="${s.dvr_host}" placeholder="Enter local IPv4 address" required autocomplete="off"></label>
       <label>RTSP port<input name="dvr_rtsp_port" type="number" min="1" max="65535" value="${s.dvr_rtsp_port ?? 554}" required></label>
     </div>
-    <label>DVR username<input name="dvr_username" ${setup ? "required" : ""} maxlength="100"
-      placeholder="${setup ? "Enter device username" : "Leave blank to use saved username"}"
+    <label>DVR username<input name="dvr_username" ${requireLogin ? "required" : ""} maxlength="100"
+      placeholder="${requireLogin ? "Enter device username" : "Leave blank to use saved username"}"
       autocapitalize="none" spellcheck="false" autocomplete="off"></label>
     <label>DVR password<input type="password" name="dvr_password" maxlength="512" autocomplete="off"
-      placeholder="${requirePassword ? "Enter device password" : "Leave blank to use saved password"}" ${requirePassword ? "required" : ""}></label>
+      placeholder="${requireLogin ? "Enter device password" : "Leave blank to use saved password"}" ${requireLogin ? "required" : ""}></label>
   `;
+}
+
+export async function recorderLogin(page, connected, skip) {
+  const saved = await api("settings");
+  if (!page.isConnected) return;
+  render(page, html`<section class="gate recovery">
+    <form method="post" class="panel stack" id="recorder-login" autocomplete="off">
+      <h1>Reconnect your DVR</h1>
+      <p>Confirm the address and use the device account with permission to view live cameras. Your iCMOB and DVRNest accounts may have different passwords.</p>
+      ${dvrFields(saved, true)}
+      <p>Only submit a verified login. Changing the address or port turns local recording off.</p>
+      <output role="status"></output>
+      <button type="submit" class="primary">Connect DVR</button>
+      <button type="button" id="skip-dvr">Continue without live video</button>
+    </form>
+  </section>`);
+  connectDvr($("recorder-login"), saved, connected);
+  $("skip-dvr").onclick = skip;
 }
 
 export function connectDvr(form, initial, connected) {
@@ -21,6 +39,9 @@ export function connectDvr(form, initial, connected) {
     const fields = Object.fromEntries(data);
     fields.dvr_host = fields.dvr_host.trim();
     fields.dvr_rtsp_port = Number(fields.dvr_rtsp_port);
+    if (fields.dvr_username && !fields.dvr_username.trim()) {
+      throw new Error("Enter a valid DVR username.");
+    }
     if (initial) {
       const moved = fields.dvr_host !== initial.dvr_host || fields.dvr_rtsp_port !== initial.dvr_rtsp_port;
       if (moved && (!fields.dvr_username || !fields.dvr_password)) {
@@ -37,6 +58,9 @@ export function connectDvr(form, initial, connected) {
     } catch (error) {
       if (error.status === 401) {
         form.querySelector("[data-retry]")?.remove();
+        const username = form.elements.dvr_username;
+        username.required = true;
+        username.placeholder = "Enter device username";
         form.elements.dvr_password.required = true;
         form.elements.dvr_password.placeholder = "Re-enter device password";
       }
@@ -142,10 +166,10 @@ export async function settings(page, connected, refresh, status) {
       </form>
       <form method="post" class="panel stack" id="dvr" autocomplete="off">
         <h2>DVR connection</h2>
-        <p>A rescan pauses video. To update just the password, leave the username blank. Enter both credentials for a new address, port or username.</p>
+        <p>A rescan pauses video. After a rejection, confirm both device credentials before reconnecting.</p>
         <p>Changing the DVR address or port turns local recording off. Review the Recording tab after connecting.</p>
         ${!status.auth_failed ? html`<p data-retry>To retry the saved login, leave both login fields blank and choose Save DVR and rescan.</p>` : ""}
-        ${dvrFields(s, false, status.auth_failed)}
+        ${dvrFields(s, status.auth_failed)}
         <p>Password storage · ${s.password_backend === "none" ? "Unavailable" : s.password_backend}</p>
         <output role="status"></output>
         <button type="submit">Save DVR and rescan</button>

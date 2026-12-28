@@ -75,13 +75,13 @@ def _migrate() -> None:
         legacy.unlink()
 
 
-def _start_runtime() -> None:
+def _start_runtime(verified_password: str | None = None) -> None:
     global _stream_error
     _stream_error = None
     if _blocked() or not db.is_setup_complete():
         return
     try:
-        password = load_dvr_password()
+        password = verified_password or load_dvr_password()
         if not password:
             _stream_error = ("This computer could not read the saved DVR login. No login was attempted. "
                              "An administrator can retry in Settings on the DVR network.")
@@ -226,7 +226,13 @@ def _configure(body: DVRBody) -> dict:
     # A pending rejection may have arrived while the previous relay was draining.
     if not body.dvr_password and _blocked():
         raise HTTPException(400, "Re-enter the DVR device password after a failed login.")
-    result = discover_channels(body.dvr_host, username, password, port=body.dvr_rtsp_port)
+    # After rejection, reconnect only configured channels. Some recorders
+    # return 403 for an unassigned channel beyond the last working camera.
+    known = None
+    if same_recorder and _blocked():
+        known = [c["channel"] for c in db.list_cameras() if c["enabled"]] or None
+    result = discover_channels(body.dvr_host, username, password, port=body.dvr_rtsp_port,
+                               known_channels=known)
     if result["auth_failed"]:
         _auth_failed()
         raise HTTPException(401, result["error"] or "DVR login rejected. Scanning stopped.")
@@ -254,8 +260,9 @@ def _configure(body: DVRBody) -> dict:
         db.set_meta("dashboard_password_hash", hash_password(body.dashboard_password))
     archive.reset()
     db.set_meta("dvr_auth_failed", "0")
-    _start_runtime()
-    return {"channels": result["channels"], "warning": result.get("warning")}
+    # Use exactly the login that passed discovery without a second Keychain read.
+    _start_runtime(password)
+    return {"channels": result["channels"], "warning": _stream_error or result.get("warning")}
 
 
 @app.get("/api/bootstrap")

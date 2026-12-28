@@ -35,7 +35,7 @@ def test_setup_login_and_protected_routes(data_dir, monkeypatch):
         "cctv.app.discover_channels",
         lambda *args, **kwargs: {"ok": True, "auth_failed": False, "channels": [1, 2], "error": None},
     )
-    monkeypatch.setattr("cctv.app._start_runtime", lambda: None)
+    monkeypatch.setattr("cctv.app._start_runtime", lambda *args: None)
 
     client = TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000), headers={"origin": "http://localhost"})
     boot = client.get("/api/bootstrap").json()

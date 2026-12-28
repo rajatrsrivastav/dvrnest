@@ -12,7 +12,7 @@ from cctv.paths import snapshots_dir
 @pytest.fixture
 def local(data_dir, monkeypatch):
     address = "http://127.0.0.1:8787"
-    monkeypatch.setattr(server, "_start_runtime", lambda: None)
+    monkeypatch.setattr(server, "_start_runtime", lambda *args: None)
     monkeypatch.setattr(server, "_stream_error", None)
     monkeypatch.setattr(server, "discover_channels", Mock(return_value={
         "channels": [1, 2], "ok": True, "auth_failed": False,
@@ -149,3 +149,26 @@ def test_local_login_unavailable_does_not_flag_rejection(data_dir, monkeypatch):
     start.assert_not_called()
     assert not server._blocked()
     assert "No login was attempted" in server._stream_error
+
+
+def test_rejected_device_login_recovery(local, monkeypatch):
+    server._auth_failed()
+    saved_user = db.get_meta("dvr_username")
+    username, password = secrets.token_hex(), secrets.token_hex()
+    launch = Mock()
+    monkeypatch.setattr(server, "_start_runtime", launch)
+    body = dict(dvr_host="127.0.0.1", dvr_username=username, dvr_password=password)
+    assert local.get("/api/status").json()["auth_failed"]
+    assert local.post("/api/dvr", json={"dvr_host": body["dvr_host"]}).status_code == 400
+    assert server.discover_channels.call_count == 1
+    server.discover_channels.return_value = dict(ok=False, channels=[], auth_failed=True, error="Denied")
+    assert local.post("/api/dvr", json=body).status_code == 401
+    assert db.get_meta("dvr_username") == saved_user
+    assert server._blocked() and not launch.called
+    server.discover_channels.return_value = dict(ok=True, channels=[1, 2], auth_failed=False)
+    response = local.post("/api/dvr", json=body)
+    assert response.is_success and not server._blocked()
+    assert server.discover_channels.call_args.kwargs["known_channels"] == [1, 2]
+    assert server.discover_channels.call_args.args[1:] == (username, password)
+    assert launch.call_count == 1 and launch.call_args.args == (password,)
+    assert username not in response.text and password not in response.text

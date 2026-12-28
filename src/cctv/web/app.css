@@ -278,3 +278,6 @@ td { border-top: 1px solid var(--border); }
   .playback-layout { gap: 16px; }
   .alert .thumb { max-height: 32vh; object-fit: contain; background: #070a0f; }
 }
+
+.gate.recovery { min-height: 0; padding: 8px 0; background: none; }
+#reconnect { margin: 4px 0 4px 8px; color: var(--warn); }
