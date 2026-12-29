@@ -1,12 +1,14 @@
 import { html, render, onSubmit, post, api } from "./ui.js";
 
-const regions = ["in", "i2", "sg", "cn", "de", "ru", "tw", "us"];
+const regions = ["i2", "in", "sg", "cn", "de", "ru", "tw", "us"];
+const regionNames = { i2: "i2 · India", in: "in", sg: "sg · Singapore", cn: "cn · China",
+  de: "de · Europe", ru: "ru · Russia", tw: "tw · Taiwan", us: "us · United States" };
 const options = (values, current) => values.map(value => value === current
-  ? html`<option selected>${value}</option>` : html`<option>${value}</option>`);
-
+  ? html`<option value="${value}" selected>${regionNames[value] || value}</option>`
+  : html`<option value="${value}">${regionNames[value] || value}</option>`);
 export function xiaomi(root, setup, accounts = {}, cameras = [], refresh) {
   const selected = new Map(), found = new Map();
-  let challenge, started = false, region = "in", username = "";
+  let challenge, started = false, region = "i2", username = "";
   const stored = () => cameras.filter(c => c.source_type === "xiaomi" && c.enabled);
   const message = text => { root.querySelector("[data-message]").textContent = text; };
   async function reload() {

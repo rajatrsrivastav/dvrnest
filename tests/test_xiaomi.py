@@ -248,3 +248,47 @@ def test_pairing_failure_safe_diagnostics(reason, expected, caplog):
     error = xiaomi._login_error(httpx.Response(500, text=reason), "captcha")
     assert expected in error.detail
     assert marker not in error.detail + caplog.text
+
+
+def test_discovery_falls_back_to_region_that_lists_camera(monkeypatch):
+    calls = []
+
+    def fake(account, token):
+        calls.append(account.region)
+        if account.region == "i2":
+            return [{**DEVICE, "region": "i2", "did": "452365990"}]
+        return []
+
+    monkeypatch.setattr(xiaomi, "_devices_in", fake)
+    found = xiaomi.devices(XiaomiRegion(account_id=UID, region="in"), "token")
+    assert [d["region"] for d in found] == ["i2"]
+    assert calls[:2] == ["in", "i2"]
+
+
+def test_discovery_keeps_chosen_region_when_it_has_cameras(monkeypatch):
+    calls = []
+
+    def fake(account, token):
+        calls.append(account.region)
+        return [{**DEVICE, "region": account.region}]
+
+    monkeypatch.setattr(xiaomi, "_devices_in", fake)
+    assert xiaomi.devices(XiaomiRegion(account_id=UID, region="sg"), "token")[0]["region"] == "sg"
+    assert calls == ["sg"]
+
+
+def test_discovery_fallback_skips_unreachable_regions(monkeypatch):
+    def fake(account, token):
+        if account.region in ("cn", "de"):
+            raise httpx.ConnectTimeout("timeout")
+        if account.region == "us":
+            return [{**DEVICE, "region": "us"}]
+        return []
+
+    monkeypatch.setattr(xiaomi, "_devices_in", fake)
+    assert xiaomi.devices(XiaomiRegion(account_id=UID, region="in"), "token")[0]["region"] == "us"
+
+
+def test_discovery_empty_everywhere(monkeypatch):
+    monkeypatch.setattr(xiaomi, "_devices_in", lambda account, token: [])
+    assert xiaomi.devices(XiaomiRegion(account_id=UID, region="in"), "token") == []

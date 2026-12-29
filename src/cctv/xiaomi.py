@@ -125,7 +125,12 @@ class Pairing:
         return XiaomiAccount(account_id=str(uid)).account_id, token
 
 
-def devices(account, token):
+# Xiaomi cloud server codes. India is "i2"; "in" is a different code that users
+# in India easily pick by mistake, and it lists none of their cameras.
+REGIONS = ("i2", "in", "sg", "cn", "de", "ru", "tw", "us")
+
+
+def _devices_in(account, token):
     relay = Go2rtc()
     relay.set_account(account.account_id, token)
     try:
@@ -139,6 +144,27 @@ def devices(account, token):
         return parse_devices(response.json(), account)
     finally:
         relay.stop()
+
+
+def devices(account, token):
+    """List cameras in the chosen region, then in the other regions if it has none.
+
+    Each returned device carries the region that actually listed it, so the saved
+    stream URL uses that region (a wrong region fails with "permit deny").
+    """
+    found = _devices_in(account, token)
+    if found:
+        return found
+    for region in REGIONS:
+        if region == account.region:
+            continue
+        try:
+            found = _devices_in(account.model_copy(update={"region": region}), token)
+        except Exception:
+            continue  # Unreachable regional server; keep looking.
+        if found:
+            return found
+    return []
 
 
 def parse_devices(data, account):
